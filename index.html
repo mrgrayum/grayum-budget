@@ -177,7 +177,7 @@
   .star.on{color:var(--green);}
   .mvbtn{background:var(--green-soft); color:var(--green-d); border:none; border-radius:8px; width:30px; height:30px; font-size:15px; font-weight:700;}
   .line-nums{display:flex; gap:6px; margin-top:8px;}
-  .line-nums .cell{flex:1; background:#f6f9fb; border-radius:9px; padding:6px 8px; text-align:center;}
+  .line-nums .cell{flex:1; background:#f6f9fb; border-radius:9px; padding:6px 8px; text-align:center; position:relative;}
   .line-nums .cell .l{font-size:10px; text-transform:uppercase; letter-spacing:.6px; color:var(--muted);}
   .line-nums .cell .n{font-size:14.5px; font-weight:700;}
   .line-nums .cell .n.neg{color:var(--red);}
@@ -188,11 +188,11 @@
      its always-green/red treatment; this only affects income lines. */
   .line-nums .cell.avail.waiting{background:var(--amber-soft);}
   /* Income over-receipt indicator (Matt, 2026-12-30): when an income line
-     has Received MORE than Planned, its Received box glows neon green.
-     Purely an indicator — no text, no other behavior changes. */
-  .line-nums .cell.neon{background:#39ff14;}
-  .line-nums .cell.neon .l{color:#14532d;}
-  .line-nums .cell.neon .n{color:#052e05;}
+     has Received MORE than Planned, its Received box gets a neon green
+     glow stroke (outline, not a fill), and a small "+$X" badge in the
+     box's top-right corner shows how much extra came in. Indicator only. */
+  .line-nums .cell.neon{box-shadow:0 0 0 2px #39ff14, 0 0 12px 3px rgba(57,255,20,.8);}
+  .line-nums .cell .over-badge{position:absolute; top:2px; right:5px; font-size:9.5px; font-weight:800; color:#0a7d1e;}
   .planned-edit{width:100%; border:none; background:transparent; text-align:center; font-weight:700; font-size:14.5px; padding:0; color:var(--ink);}
   .planned-edit:focus{outline:none;}
   .progress{height:5px; background:#e7edf3; border-radius:3px; margin-top:9px; overflow:hidden;}
@@ -352,7 +352,7 @@
    cents. Formulas mirror check_seed.py exactly (baseline-verified).
    ===================================================================== */
 
-const APP_VERSION = "2026-12-30 · neon-received";
+const APP_VERSION = "2026-12-30 · neon-glow";
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, el) => (el || document).querySelector(sel);
@@ -878,7 +878,7 @@ function lineCard(line, flows) {
         ${closed ? `<div class="n">${fmt(line.plannedCents)}</div>`
                  : `<input class="planned-edit money" data-line="${line.id}" value="${fmt(line.plannedCents)}" inputmode="numeric" aria-label="Planned for ${esc(line.itemName)}">`}
       </div>
-      <div class="cell${income && spent > line.plannedCents ? " neon" : ""}"><div class="l">${income ? "Received" : "Spent"}</div><div class="n">${fmt(spent)}</div></div>
+      <div class="cell${income && spent > line.plannedCents ? " neon" : ""}"><div class="l">${income ? "Received" : "Spent"}</div><div class="n">${fmt(spent)}</div>${income && spent > line.plannedCents ? `<span class="over-badge">+${fmt(spent - line.plannedCents)}</span>` : ""}</div>
       <div class="cell avail${income && outDisp > 0 ? " waiting" : ""}"><div class="l">${income ? "Outstanding" : "Available"}</div><div class="n ${outDisp < 0 ? "neg" : ""}">${fmt(outDisp)}</div></div>
     </div>
     ${target}
