@@ -187,6 +187,12 @@
      (waiting on money — attention, not alarm). Spending Available keeps
      its always-green/red treatment; this only affects income lines. */
   .line-nums .cell.avail.waiting{background:var(--amber-soft);}
+  /* Income over-receipt indicator (Matt, 2026-12-30): when an income line
+     has Received MORE than Planned, its Received box glows neon green.
+     Purely an indicator — no text, no other behavior changes. */
+  .line-nums .cell.neon{background:#39ff14;}
+  .line-nums .cell.neon .l{color:#14532d;}
+  .line-nums .cell.neon .n{color:#052e05;}
   .planned-edit{width:100%; border:none; background:transparent; text-align:center; font-weight:700; font-size:14.5px; padding:0; color:var(--ink);}
   .planned-edit:focus{outline:none;}
   .progress{height:5px; background:#e7edf3; border-radius:3px; margin-top:9px; overflow:hidden;}
@@ -346,7 +352,7 @@
    cents. Formulas mirror check_seed.py exactly (baseline-verified).
    ===================================================================== */
 
-const APP_VERSION = "2026-12-30 · overage-ltb";
+const APP_VERSION = "2026-12-30 · neon-received";
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, el) => (el || document).querySelector(sel);
@@ -872,7 +878,7 @@ function lineCard(line, flows) {
         ${closed ? `<div class="n">${fmt(line.plannedCents)}</div>`
                  : `<input class="planned-edit money" data-line="${line.id}" value="${fmt(line.plannedCents)}" inputmode="numeric" aria-label="Planned for ${esc(line.itemName)}">`}
       </div>
-      <div class="cell"><div class="l">${income ? "Received" : "Spent"}</div><div class="n">${fmt(spent)}</div></div>
+      <div class="cell${income && spent > line.plannedCents ? " neon" : ""}"><div class="l">${income ? "Received" : "Spent"}</div><div class="n">${fmt(spent)}</div></div>
       <div class="cell avail${income && outDisp > 0 ? " waiting" : ""}"><div class="l">${income ? "Outstanding" : "Available"}</div><div class="n ${outDisp < 0 ? "neg" : ""}">${fmt(outDisp)}</div></div>
     </div>
     ${target}
