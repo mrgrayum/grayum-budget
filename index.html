@@ -346,7 +346,7 @@
    cents. Formulas mirror check_seed.py exactly (baseline-verified).
    ===================================================================== */
 
-const APP_VERSION = "2026-11-25 · month-scoped";
+const APP_VERSION = "2026-12-30 · overage-ltb";
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, el) => (el || document).querySelector(sel);
@@ -404,12 +404,12 @@ function planVerdict(flows) { // Matt's two plan checks, as compact verdict line
   // received, floored at 0). Both checks anchor to the ACTIVE month.
   const t = monthTotals(activeMonth(), flows);
   const b = balancer(flows);
-  const ltb = t.incPlanned - t.outPlanned; // Left to Budget, active month
+  const ltb = t.ltb; // Left to Budget, active month (income at max of Planned / Received)
   const cov = `Assigned ${fmt(b.assigned)} · ${fmt(b.held)} on hand + ${fmt(b.expected)} still coming in`;
   let plan;
   if (ltb > 0) plan = `<div class="small pos" style="margin-top:4px;">You still have ${fmt(ltb)} to plan — expected income not yet put into items.</div>`;
   else if (ltb === 0) plan = `<div class="small pos" style="margin-top:4px;">Plan balances — put-ins equal expected income this month.</div>`;
-  else plan = `<div class="small neg" style="margin-top:4px;">Over budget — ${fmt(-ltb)} more planned into items than the ${fmt(t.incPlanned)} expected this month.</div>`;
+  else plan = `<div class="small neg" style="margin-top:4px;">Over budget — ${fmt(-ltb)} more planned into items than the ${fmt(t.incEffective)} expected this month.</div>`;
   const covLine = b.over > 0
     ? `<div class="small neg" style="margin-top:4px;">${cov} (${fmt(b.over)} too much)</div>`
     : `<div class="small muted" style="margin-top:4px;">${cov}</div>`;
@@ -654,14 +654,24 @@ function monthTotals(month, flows, includeArchivedPlan) {
   //   that moved against an item counts whether or not the item is
   //   currently archived, so balanceCheck's Budget (actual) never moves
   //   when an item is archived or unarchived.
-  let incPlanned = 0, outPlanned = 0, received = 0, spent = 0;
+  let incPlanned = 0, incEffective = 0, outPlanned = 0, received = 0, spent = 0;
   S.monthLines.filter(l => l.month === month).forEach(l => {
     const f = flows.get(l.id) || 0;
     const inPlan = includeArchivedPlan || !lineArchived(l);
-    if (isIncomeItem(l.itemId)) { received += f; if (inPlan) incPlanned += l.plannedCents; }
+    if (isIncomeItem(l.itemId)) {
+      received += f;
+      // incEffective (Matt, 2026-12-30): for Left to Budget, each income
+      // line counts at whichever is higher — Planned or actually Received.
+      // Money that arrived beyond the plan is real and has to be budgeted;
+      // a line that merely under-received still counts at full Planned, so
+      // a late paycheck never cuts the figure mid-month. incPlanned stays
+      // the pure Planned total for the balancer / coverage math, which
+      // already treats over-receipts as cash on hand.
+      if (inPlan) { incPlanned += l.plannedCents; incEffective += Math.max(l.plannedCents, f); }
+    }
     else { spent += -f; if (inPlan) outPlanned += l.plannedCents; }
   });
-  return { incPlanned, outPlanned, received, spent, ltb: incPlanned - outPlanned };
+  return { incPlanned, incEffective, outPlanned, received, spent, ltb: incEffective - outPlanned };
 }
 function accountBalance(acctId) {
   const a = accountById(acctId);
@@ -799,7 +809,7 @@ function tadPanel(flows) {
   return `<div class="card tad">
     <h3>Total Available Dollars</h3>
     <div class="kv"><span class="k">In your accounts</span><span class="v">${fmt(bc.accountsTotal)}</span></div>
-    <div class="kv"><span class="k">Expected income this month</span><span class="v">${fmt(t.incPlanned)}</span></div>
+    <div class="kv"><span class="k">Expected income this month</span><span class="v">${fmt(t.incEffective)}</span></div>
     <div class="kv"><span class="k">Planned into items</span><span class="v">${fmt(t.outPlanned)}</span></div>
     <div class="kv"><span class="k">Difference</span><span class="v ${t.ltb < 0 ? "neg" : "pos"}">${fmtSigned(t.ltb)}</span></div>
     ${planDiffBanner(t.ltb)}
@@ -816,6 +826,11 @@ function lineCard(line, flows) {
   const spent = income ? f : lineSpentGross(line);
   const remaining = line.plannedCents - spent;
   const avail = lineAvailable(line, flows);
+  // Income Outstanding display (Matt, 2026-12-30): receiving MORE than
+  // planned is good news, never an alarm — the displayed Outstanding
+  // floors at $0.00 and the overage flows into Left to Budget instead
+  // (see incEffective in monthTotals). Non-income lines use avail as-is.
+  const outDisp = income ? Math.max(0, avail) : avail;
   const closed = S.months[line.month] && S.months[line.month].closed;
   // Non-income lines: Planned is a contribution into the item's accumulated pot, not a
   // spending cap — so the bar shows the share of the pot (Available + Spent) used this
@@ -831,11 +846,12 @@ function lineCard(line, flows) {
   const pct = income
     ? (line.plannedCents > 0 ? Math.min(100, Math.max(0, spent / line.plannedCents * 100)) : 0)
     : (pot > 0 ? Math.min(100, Math.max(0, spent / pot * 100)) : 0);
-  // The ONLY per-line alarm is an overdrawn pot: red keys off Available < 0 for
-  // every line, income included (for income, Available = Planned − Received,
-  // so this is the same condition as before whenever Planned ≥ 0 — but nothing
-  // anywhere flags merely spending/receiving past the Planned figure).
-  const overCls = avail < 0 ? "over" : "";
+  // The ONLY per-line alarm is an overdrawn pot: red keys off Available < 0
+  // on non-income lines. Income lines never show red (Matt, 2026-12-30):
+  // receiving past the Planned figure is extra money to budget, not a
+  // shortfall — nothing anywhere flags merely spending/receiving past the
+  // Planned figure.
+  const overCls = !income && avail < 0 ? "over" : "";
   let due = "";
   if (item.dueDay) {
     const [y, mo] = line.month.split("-").map(Number);
@@ -857,7 +873,7 @@ function lineCard(line, flows) {
                  : `<input class="planned-edit money" data-line="${line.id}" value="${fmt(line.plannedCents)}" inputmode="numeric" aria-label="Planned for ${esc(line.itemName)}">`}
       </div>
       <div class="cell"><div class="l">${income ? "Received" : "Spent"}</div><div class="n">${fmt(spent)}</div></div>
-      <div class="cell avail${income && avail > 0 ? " waiting" : ""}"><div class="l">${income ? "Outstanding" : "Available"}</div><div class="n ${avail < 0 ? "neg" : ""}">${fmt(avail)}</div></div>
+      <div class="cell avail${income && outDisp > 0 ? " waiting" : ""}"><div class="l">${income ? "Outstanding" : "Available"}</div><div class="n ${outDisp < 0 ? "neg" : ""}">${fmt(outDisp)}</div></div>
     </div>
     ${target}
     <div class="progress"><div class="${overCls}" style="width:${pct}%"></div></div>
@@ -1061,7 +1077,7 @@ function lineFigureSuffix(line, flows) {
   // lines, Outstanding for income lines (lineAvailable returns
   // Planned - Received for income, which IS the outstanding figure).
   const v = lineAvailable(line, flows);
-  return isIncomeItem(line.itemId) ? ` · ${fmt(v)} outstanding` : ` · ${fmt(v)} available`;
+  return isIncomeItem(line.itemId) ? ` · ${fmt(Math.max(0, v))} outstanding` : ` · ${fmt(v)} available`;
 }
 function itemOptionsGrouped(month, selectedItemId, mode) {
   // mode "in" lists income items only, "out" non-income only; no mode
@@ -1133,7 +1149,7 @@ function tadPanelFor(month, flows) {
     <div class="kv"><span class="k">Budget (actual)</span><span class="v">${fmt(bc.budgetLayer)}</span></div>
     <div class="kv"><span class="k">Difference</span><span class="v ${diffCls(bc.difference)}">${fmtSigned(bc.difference)}</span></div>
     ${diffBanner(bc.difference)}
-    <div class="kv"><span class="k muted">Expected income this month</span><span class="v muted">${fmt(monthTotals(month, flows).incPlanned)}</span></div>
+    <div class="kv"><span class="k muted">Expected income this month</span><span class="v muted">${fmt(monthTotals(month, flows).incEffective)}</span></div>
     ${planVerdict(flows)}
   </div>`;
 }
@@ -1744,7 +1760,7 @@ function openItemDetail(lineId) {
        || destAccounts[0] || null)
     : null;
   openModal(`<h2>${esc(line.itemName)}</h2>
-    <div class="kv"><span class="k">${income ? "Outstanding" : "Available"} (${monthLabel(line.month)})</span><span class="v ${avail < 0 ? "neg" : ""}">${fmt(avail)}</span></div>
+    <div class="kv"><span class="k">${income ? "Outstanding" : "Available"} (${monthLabel(line.month)})</span><span class="v ${!income && avail < 0 ? "neg" : ""}">${fmt(income ? Math.max(0, avail) : avail)}</span></div>
     <div class="kv"><span class="k">Planned</span><span class="v">${fmt(line.plannedCents)}</span></div>
     ${fieldHtml("Item name", `<input type="text" id="it-name" value="${esc(item.name || line.itemName)}">`,
       "Renaming updates this item from the current month on — past months keep the name they had.")}
