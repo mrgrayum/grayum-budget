@@ -266,6 +266,32 @@
     .acctbox .bl{font-size:16px;}
     .acctbox .cl{font-size:10.5px;}
   }
+
+  /* ---------- HSA receipt log (2027-01-01) ---------- */
+  body.hsa-lock{touch-action:pan-y;}
+  .hsa-total{text-align:center; padding:18px 14px;}
+  .hsa-total .lbl{font-size:11px; text-transform:uppercase; letter-spacing:.8px; color:var(--muted);}
+  .hsa-total .val{font-size:34px; font-weight:800; color:var(--navy); line-height:1.15;}
+  .hsa-total .sub{font-size:13px; color:var(--muted);}
+  .hsa-chips{display:flex; flex-wrap:wrap; gap:8px;}
+  .hsa-chip{border:1.5px solid var(--line); background:#fff; color:var(--ink); border-radius:999px;
+    padding:10px 16px; font-size:15px; font-weight:600; min-height:44px;}
+  .hsa-chip.on{background:var(--green); border-color:var(--green); color:#fff;}
+  .hsa-form .field input,.hsa-form .field select,.hsa-form .field textarea{padding:13px 12px; min-height:48px;}
+  .hsa-save{padding:15px 16px; font-size:16px; border-radius:12px;}
+  .hsa-entry{display:flex; gap:10px; align-items:flex-start; padding:12px 0; border-bottom:1px solid var(--line);}
+  .hsa-entry:last-child{border-bottom:none;}
+  .hsa-entry .grow{flex:1; min-width:0;}
+  .hsa-entry .what{font-weight:700; overflow-wrap:anywhere;}
+  .hsa-entry .meta{font-size:13px; color:var(--muted); overflow-wrap:anywhere;}
+  .hsa-entry .amt{font-weight:800; white-space:nowrap;}
+  .hsa-tag{display:inline-block; font-size:11px; font-weight:700; border-radius:999px; padding:2px 8px; margin-left:6px; vertical-align:1px;}
+  .hsa-tag.owed{background:var(--amber-soft); color:#6b5310;}
+  .hsa-tag.done{background:var(--green-soft); color:var(--green-d);}
+  .hsa-tag.card{background:#eef2f6; color:var(--navy);}
+  .hsa-actions{display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;}
+  .hsa-actions .btn.small{min-height:40px; padding:9px 14px;}
+  .hsa-photo-name{font-size:13px; color:var(--green-d); font-weight:600; margin-top:6px; overflow-wrap:anywhere;}
   @media print{
     nav.tabbar, header.topbar .who, .fab, .mvbtn, .star, .addrow, .no-print{display:none !important;}
     body{background:#fff;} main{padding:0;}
@@ -328,6 +354,7 @@
     <button data-tab="activity"><span class="ic">☰</span>Activity</button>
     <button data-tab="review"><span class="ic">✓</span>Review</button>
     <button data-tab="accounts"><span class="ic">▤</span>Accounts</button>
+    <button data-tab="hsa"><span class="ic">✚</span>HSA</button>
     <button data-tab="more"><span class="ic">•••</span>More</button>
     <div class="tabltb" id="tabltb"><span>Left to Budget</span><span class="val" id="tabltb-val">$0.00</span></div>
   </nav>
@@ -344,6 +371,7 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-storage-compat.js"></script>
 <script>
 "use strict";
 /* =====================================================================
@@ -352,7 +380,7 @@
    cents. Formulas mirror check_seed.py exactly (baseline-verified).
    ===================================================================== */
 
-const APP_VERSION = "2026-12-30 · neon-glow";
+const APP_VERSION = "2027-01-01 · hsa-tab";
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, el) => (el || document).querySelector(sel);
@@ -502,12 +530,12 @@ function isAllowed(email) { return !!email && ALLOWLIST.includes(String(email).t
 
 /* ---------------- app state ---------------- */
 const COLLECTIONS = ["groups", "items", "monthLines", "accounts", "transactions", "splits",
-  "recurring", "statementImports", "statementRows", "merchantMappings", "budgetMoves"];
+  "recurring", "statementImports", "statementRows", "merchantMappings", "budgetMoves", "hsaReceipts"];
 const S = {
   user: null,
   groups: [], items: [], months: {}, monthLines: [], accounts: [],
   transactions: [], splits: [], recurring: [], statementImports: [],
-  statementRows: [], merchantMappings: [], budgetMoves: [],
+  statementRows: [], merchantMappings: [], budgetMoves: [], hsaReceipts: [],
   loaded: false,
 };
 const UI = {
@@ -526,7 +554,7 @@ function startListeners() {
   S.monthsLoaded = false;
   COLLECTIONS.forEach(name => {
     unsubscribers.push(colRef(name).onSnapshot(snap => {
-      S[name] = snap.docs.map(d => d.data());
+      S[name] = snap.docs.map(d => name === "hsaReceipts" ? Object.assign({}, d.data(), { id: d.id }) : d.data());
       S.loaded = true;
       S.loadedCols.add(name);
       if (name === "statementRows") { S.rowsLoaded = true; purgeDuplicateRows(); }
@@ -754,7 +782,9 @@ function render() {
   else if (UI.tab === "activity") main.innerHTML = activityView();
   else if (UI.tab === "review") main.innerHTML = reviewView();
   else if (UI.tab === "accounts") main.innerHTML = accountsView(flows);
+  else if (UI.tab === "hsa") main.innerHTML = hsaView();
   else if (UI.tab === "more") main.innerHTML = moreView();
+  document.body.classList.toggle("hsa-lock", UI.tab === "hsa");
   bindView(flows);
   $("#fab").classList.toggle("hidden", UI.tab !== "budget" && UI.tab !== "activity");
 }
@@ -2192,6 +2222,253 @@ function bindBackupImport() {
   const impBtn = $("[data-act='importbackup']");
   if (impBtn) impBtn.addEventListener("click", () => { const f = $("#backup-file"); if (f) f.click(); });
 }
+
+/* ---------------- HSA receipt log (2027-01-01) ----------------
+   Separate from the budget: entries live in their own Firestore
+   collection (hsaReceipts) and never touch budget math, categories,
+   balances, or any existing collection. Receipt photos are converted
+   to PDF in the browser and stored in Firebase Storage under
+   receipts/hsa/ (covered by the existing storage.rules pattern).
+   Saving an entry never waits on the photo: if Storage is not enabled
+   or the upload fails, the entry still saves and the page explains
+   the one console step needed. */
+const HSA_PEOPLE = ["Matt", "Stephanie", "Hunter", "Tanner", "Brady", "Grayson", "Family"];
+const HSA = {
+  draft: null,        // form values, kept across re-renders
+  photoFile: null,    // chosen photo File, kept across re-renders
+  saving: false,
+  photoWarn: "",      // shown when a photo could not be stored
+};
+function hsaDraft() {
+  if (!HSA.draft) HSA.draft = { date: todayStr(), person: "Family", what: "", store: "",
+    amount: "", paidWith: "out", notes: "" };
+  return HSA.draft;
+}
+function hsaEntries() {
+  return (S.hsaReceipts || []).slice().sort((a, b) =>
+    String(b.date || "").localeCompare(String(a.date || "")) ||
+    String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+}
+function hsaOwedCents() {
+  return (S.hsaReceipts || [])
+    .filter(e => e.paidWith !== "card" && !e.reimbursed)
+    .reduce((sum, e) => sum + (Number(e.amountCents) || 0), 0);
+}
+function hsaDateLabel(d) {
+  const p = String(d || "").split("-").map(Number);
+  if (p.length !== 3 || !p[0]) return esc(d || "");
+  return new Date(p[0], p[1] - 1, p[2]).toLocaleDateString("en-US",
+    { month: "short", day: "numeric", year: "numeric" });
+}
+function hsaView() {
+  const d = hsaDraft();
+  const entries = hsaEntries();
+  const owed = hsaOwedCents();
+  const owedCount = entries.filter(e => e.paidWith !== "card" && !e.reimbursed).length;
+  const chips = HSA_PEOPLE.map(p =>
+    `<button type="button" class="hsa-chip${d.person === p ? " on" : ""}" data-hsa-person="${p}">${p}</button>`).join("");
+  const rows = entries.map(e => {
+    const tag = e.paidWith === "card"
+      ? `<span class="hsa-tag card">HSA card</span>`
+      : e.reimbursed ? `<span class="hsa-tag done">Reimbursed</span>`
+                     : `<span class="hsa-tag owed">Owed back</span>`;
+    const meta = [hsaDateLabel(e.date), esc(e.person || ""), e.store ? esc(e.store) : ""]
+      .filter(Boolean).join(" · ");
+    const pdf = e.receiptUrl
+      ? `<div class="meta"><a href="${esc(e.receiptUrl)}" target="_blank" rel="noopener">Receipt PDF</a></div>` : "";
+    const notes = e.notes ? `<div class="meta">${esc(e.notes)}</div>` : "";
+    const reimbBtn = e.paidWith !== "card"
+      ? `<button type="button" class="btn secondary small" data-hsa-reimb="${esc(e.id)}">${e.reimbursed ? "Undo reimbursed" : "Mark reimbursed"}</button>` : "";
+    return `<div class="hsa-entry">
+      <div class="grow">
+        <div class="what">${esc(e.what || "")}${tag}</div>
+        <div class="meta">${meta}</div>${notes}${pdf}
+        <div class="hsa-actions">${reimbBtn}
+          <button type="button" class="btn secondary small" data-hsa-del="${esc(e.id)}">Delete</button>
+        </div>
+      </div>
+      <div class="amt">${fmt(Number(e.amountCents) || 0)}</div>
+    </div>`;
+  }).join("");
+  return `
+  <div class="card hsa-total">
+    <div class="lbl">Owed back to you</div>
+    <div class="val">${fmt(owed)}</div>
+    <div class="sub">${owedCount ? owedCount + (owedCount === 1 ? " receipt" : " receipts") + " paid out of pocket, not yet reimbursed" : "Nothing waiting to be reimbursed"}</div>
+  </div>
+  ${HSA.photoWarn ? `<div class="notice">${esc(HSA.photoWarn)}</div>` : ""}
+  <div class="card hsa-form">
+    <h3>Add a receipt</h3>
+    <div class="field"><label>Who was it for?</label>
+      <div class="hsa-chips" id="hsa-people">${chips}</div></div>
+    <div class="field"><label for="hsa-what">What was it?</label>
+      <input id="hsa-what" type="text" placeholder="Cold medicine, copay, glasses..." value="${esc(d.what)}" autocomplete="off"></div>
+    <div class="field"><label for="hsa-amount">Amount</label>
+      <input id="hsa-amount" type="text" inputmode="decimal" placeholder="0.00" value="${esc(d.amount)}" autocomplete="off"></div>
+    <div class="field"><label for="hsa-date">Date</label>
+      <input id="hsa-date" type="date" value="${esc(d.date)}"></div>
+    <div class="field"><label for="hsa-store">Store or provider (optional)</label>
+      <input id="hsa-store" type="text" placeholder="CVS, Steadfast Family Dental..." value="${esc(d.store)}" autocomplete="off"></div>
+    <div class="field"><label>Paid with</label>
+      <div class="hsa-chips" id="hsa-paid">
+        <button type="button" class="hsa-chip${d.paidWith !== "card" ? " on" : ""}" data-hsa-paid="out">Out of pocket</button>
+        <button type="button" class="hsa-chip${d.paidWith === "card" ? " on" : ""}" data-hsa-paid="card">HSA card</button>
+      </div></div>
+    <div class="field"><label for="hsa-photo">Receipt photo (optional, saved as PDF)</label>
+      <div class="filepick"><input type="file" id="hsa-photo" accept="image/*"></div>
+      ${HSA.photoFile ? `<div class="hsa-photo-name">Photo ready: ${esc(HSA.photoFile.name)}</div>` : ""}
+    </div>
+    <div class="field"><label for="hsa-notes">Notes (optional)</label>
+      <textarea id="hsa-notes" rows="2" placeholder="Anything worth remembering">${esc(d.notes)}</textarea></div>
+    <button type="button" class="btn hsa-save" id="hsa-save" ${HSA.saving ? "disabled" : ""}>${HSA.saving ? "Saving..." : "Save receipt"}</button>
+  </div>
+  <div class="card">
+    <h3>Recent receipts</h3>
+    ${rows || '<p class="small muted">No receipts logged yet. Add your first one above.</p>'}
+  </div>`;
+}
+function bindHsa() {
+  const d = hsaDraft();
+  const keep = () => {
+    const g = id => { const el = $(id); return el ? el.value : ""; };
+    d.what = g("#hsa-what"); d.amount = g("#hsa-amount"); d.date = g("#hsa-date") || todayStr();
+    d.store = g("#hsa-store"); d.notes = g("#hsa-notes");
+  };
+  ["#hsa-what", "#hsa-amount", "#hsa-date", "#hsa-store", "#hsa-notes"].forEach(id => {
+    const el = $(id); if (el) el.addEventListener("input", keep);
+  });
+  $$("[data-hsa-person]").forEach(b => b.addEventListener("click", () => {
+    keep(); d.person = b.dataset.hsaPerson; render();
+  }));
+  $$("[data-hsa-paid]").forEach(b => b.addEventListener("click", () => {
+    keep(); d.paidWith = b.dataset.hsaPaid; render();
+  }));
+  const photo = $("#hsa-photo");
+  if (photo) photo.addEventListener("change", () => {
+    keep();
+    HSA.photoFile = photo.files && photo.files[0] ? photo.files[0] : null;
+    render();
+  });
+  const save = $("#hsa-save");
+  if (save) save.addEventListener("click", () => { keep(); hsaSave(); });
+  $$("[data-hsa-reimb]").forEach(b => b.addEventListener("click", async () => {
+    const e = (S.hsaReceipts || []).find(x => String(x.id) === b.dataset.hsaReimb);
+    if (!e) return;
+    try { await colRef("hsaReceipts").doc(String(e.id)).update({ reimbursed: !e.reimbursed }); }
+    catch (err) { console.error("hsa reimburse", err); toast("Could not update that receipt."); }
+  }));
+  $$("[data-hsa-del]").forEach(b => b.addEventListener("click", async () => {
+    const e = (S.hsaReceipts || []).find(x => String(x.id) === b.dataset.hsaDel);
+    if (!e) return;
+    if (!confirm(`Delete this receipt? ${e.what || ""} ${fmt(Number(e.amountCents) || 0)}`)) return;
+    try {
+      await colRef("hsaReceipts").doc(String(e.id)).delete();
+      if (e.receiptPath && window.firebase && firebase.storage) {
+        firebase.storage().ref(e.receiptPath).delete().catch(() => {});
+      }
+      toast("Receipt deleted.");
+    } catch (err) { console.error("hsa delete", err); toast("Could not delete that receipt."); }
+  }));
+}
+async function hsaSave() {
+  if (HSA.saving) return;
+  const d = hsaDraft();
+  const amountCents = Math.round(Math.abs(parseFloat(String(d.amount).replace(/[^0-9.]/g, "")) || 0) * 100);
+  if (!d.what.trim()) { toast("Say what it was first."); return; }
+  if (!amountCents) { toast("Enter the amount first."); return; }
+  HSA.saving = true; render();
+  const entry = {
+    date: d.date || todayStr(), person: d.person, what: d.what.trim(),
+    store: d.store.trim(), amountCents, paidWith: d.paidWith === "card" ? "card" : "out",
+    reimbursed: false, notes: d.notes.trim(),
+    createdAt: new Date().toISOString(),
+    createdBy: S.user ? S.user.email : "",
+  };
+  let ref = null;
+  try {
+    ref = await colRef("hsaReceipts").add(entry);
+  } catch (err) {
+    console.error("hsa save", err);
+    HSA.saving = false;
+    toast("Could not save. Check your connection and try again.");
+    render();
+    return;
+  }
+  // Entry is saved. Photo is best-effort and never blocks the save.
+  let photoMsg = "";
+  if (HSA.photoFile) {
+    try {
+      const pdf = await hsaPhotoToPdf(HSA.photoFile);
+      if (!window.firebase || !firebase.storage) throw new Error("storage-sdk-missing");
+      const path = "receipts/hsa/" + ref.id + ".pdf";
+      const snap = await firebase.storage().ref(path).put(pdf, { contentType: "application/pdf" });
+      const url = await snap.ref.getDownloadURL();
+      await ref.update({ receiptPath: path, receiptUrl: url });
+    } catch (err) {
+      console.error("hsa photo", err);
+      photoMsg = "Receipt saved, but the photo could not be stored. Photo storage may need "
+        + "enabling: in the Firebase console for grayum-budget, open Build, then Storage, "
+        + "then Get started, and publish the storage rules. The entry itself is safe.";
+    }
+  }
+  HSA.photoWarn = photoMsg;
+  HSA.photoFile = null;
+  HSA.draft = { date: todayStr(), person: d.person, what: "", store: "",
+    amount: "", paidWith: d.paidWith, notes: "" };
+  HSA.saving = false;
+  toast(photoMsg ? "Receipt saved. Photo not stored." : "Receipt saved.");
+  render();
+}
+/* Convert a receipt photo to a one-page PDF in the browser: decode,
+   downscale to at most 1600px, re-encode as JPEG, wrap in a minimal
+   PDF with the JPEG embedded as-is (DCTDecode). */
+async function hsaPhotoToPdf(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = url;
+    });
+    const scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w; canvas.height = h;
+    canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+    const jpeg = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.82));
+    if (!jpeg) throw new Error("jpeg-encode-failed");
+    const jpg = new Uint8Array(await jpeg.arrayBuffer());
+    // Page size in points, image aspect preserved, fit inside Letter.
+    const pw = 612, ph = Math.min(792, Math.round(612 * h / w));
+    const enc = new TextEncoder();
+    const parts = []; let len = 0; const offsets = [];
+    const push = bytes => { parts.push(bytes); len += bytes.length; };
+    const pushStr = str => push(enc.encode(str));
+    pushStr("%PDF-1.4\n");
+    const obj = (n, body) => { offsets[n] = len; pushStr(n + " 0 obj\n" + body + "\nendobj\n"); };
+    obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] `
+      + `/Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>`);
+    offsets[4] = len;
+    pushStr(`4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} `
+      + `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`);
+    push(jpg);
+    pushStr("\nendstream\nendobj\n");
+    const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im1 Do Q`;
+    obj(5, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    const xrefAt = len;
+    let xref = "xref\n0 6\n0000000000 65535 f \n";
+    for (let n = 1; n <= 5; n++) xref += String(offsets[n]).padStart(10, "0") + " 00000 n \n";
+    pushStr(xref + `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF`);
+    return new Blob(parts, { type: "application/pdf" });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 function bindView(flows) {
   $$(".planned-edit").forEach(inp => {
     const line = lineById(Number(inp.dataset.line));
@@ -2219,6 +2496,7 @@ function bindView(flows) {
   const isel = $("#imp-select");
   if (isel) isel.addEventListener("change", () => { UI.reviewImportId = Number(isel.value); render(); });
   bindBackupImport();
+  if (UI.tab === "hsa") bindHsa();
 }
 
 /* Hard refresh: best-effort clear of Cache Storage, then reload with a
