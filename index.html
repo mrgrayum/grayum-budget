@@ -325,6 +325,9 @@
     background:#fff; border-radius:12px; font-size:15px; font-weight:600; color:var(--ink);}
   .hsa-range-btn .sub{font-size:13px; font-weight:500; color:var(--muted); white-space:nowrap;}
   .hsa-range-btn:disabled{opacity:.45;}
+  .hsa-filter-chips{margin:4px 0 10px;}
+  .hsa-select-actions{display:flex; gap:8px; flex:1; justify-content:flex-end;}
+  .hsa-select-actions .btn.small{min-height:40px; padding:9px 14px;}
   @media print{
     nav.tabbar, header.topbar .who, .fab, .mvbtn, .star, .addrow, .no-print{display:none !important;}
     body{background:#fff;} main{padding:0;}
@@ -412,7 +415,7 @@
    cents. Formulas mirror check_seed.py exactly (baseline-verified).
    ===================================================================== */
 
-const APP_VERSION = "2027-01-01 · hsa-select-export";
+const APP_VERSION = "2027-01-01 · hsa-mark-filter";
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, el) => (el || document).querySelector(sel);
@@ -2272,8 +2275,9 @@ const HSA = {
   attachTo: null,   // entry id an Add-photo pick belongs to
   saving: false,
   view: "add",      // "add" (submission form) or "list" (running receipts)
-  selecting: false, // delete-selection mode on the Receipts list
+  selecting: false, // selection mode on the Receipts list (delete / mark)
   selected: {},     // entry id -> true, in selection mode
+  filter: "all",    // Receipts list filter: all | owed | reimbursed | card
 };
 function hsaDraft() {
   if (!HSA.draft) HSA.draft = { date: todayStr(), person: "Family", what: "", store: "",
@@ -3154,7 +3158,19 @@ function hsaView() {
   const sub = HSA.view === "list" ? "list" : "add";
   const chips = HSA_PEOPLE.map(p =>
     `<button type="button" class="hsa-chip${d.person === p ? " on" : ""}" data-hsa-person="${p}">${p}</button>`).join("");
-  const rows = entries.map(e => {
+  const filterDefs = [
+    { key: "all", label: "All", test: () => true },
+    { key: "owed", label: "Owed", test: e => e.paidWith !== "card" && !e.reimbursed },
+    { key: "reimbursed", label: "Reimbursed", test: e => e.paidWith !== "card" && !!e.reimbursed },
+    { key: "card", label: "HSA card", test: e => e.paidWith === "card" },
+  ];
+  const activeFilter = filterDefs.find(f => f.key === HSA.filter) || filterDefs[0];
+  const visible = entries.filter(activeFilter.test);
+  const filterChips = filterDefs.map(f => {
+    const n = entries.filter(f.test).length;
+    return `<button type="button" class="hsa-chip${activeFilter.key === f.key ? " on" : ""}" data-hsa-filter="${f.key}">${f.label}${n ? ` (${n})` : ""}</button>`;
+  }).join("");
+  const rows = visible.map(e => {
     const tag = e.paidWith === "card"
       ? `<span class="hsa-tag card">HSA card</span>`
       : e.reimbursed ? `<span class="hsa-tag done">Reimbursed</span>`
@@ -3164,8 +3180,6 @@ function hsaView() {
     const pdf = e.receiptUrl
       ? `<div class="meta"><a href="${esc(e.receiptUrl)}" target="_blank" rel="noopener">Receipt PDF</a></div>` : "";
     const notes = e.notes ? `<div class="meta">${esc(e.notes)}</div>` : "";
-    const reimbBtn = e.paidWith !== "card"
-      ? `<button type="button" class="btn secondary small" data-hsa-reimb="${esc(e.id)}">${e.reimbursed ? "Undo reimbursed" : "Mark reimbursed"}</button>` : "";
     const photoBtns = e.hasPhoto
       ? `<button type="button" class="btn secondary small" data-hsa-view="${esc(e.id)}">View photo</button>
          <button type="button" class="btn secondary small" data-hsa-pdf="${esc(e.id)}">Receipt PDF</button>`
@@ -3177,12 +3191,23 @@ function hsaView() {
       <div class="grow">
         <div class="what">${esc(e.what || "")}${tag}</div>
         <div class="meta">${meta}</div>${notes}${pdf}
-        ${selecting ? "" : `<div class="hsa-actions">${reimbBtn}${photoBtns}</div>`}
+        ${selecting ? "" : `<div class="hsa-actions">${photoBtns}</div>`}
       </div>
       <div class="amt">${fmt(Number(e.amountCents) || 0)}</div>
     </div>`;
   }).join("");
-  const selCount = HSA.selecting ? entries.filter(e => HSA.selected[e.id]).length : 0;
+  const selEntries = HSA.selecting ? visible.filter(e => HSA.selected[e.id]) : [];
+  const selCount = selEntries.length;
+  const selOwed = selEntries.filter(e => e.paidWith !== "card" && !e.reimbursed);
+  const selReimb = selEntries.filter(e => e.paidWith !== "card" && e.reimbursed);
+  const markLabel = selOwed.length ? "Mark reimbursed" : "Undo reimbursed";
+  const markDisabled = !selOwed.length && !selReimb.length;
+  const emptyMsg = !entries.length
+    ? "No receipts logged yet. Add your first one on the Add receipt tab."
+    : activeFilter.key === "owed" ? "Nothing owed right now."
+    : activeFilter.key === "reimbursed" ? "No reimbursed receipts yet."
+    : activeFilter.key === "card" ? "No HSA card receipts yet."
+    : "No receipts here.";
   const formCard = `
   <div class="card hsa-form">
     <h3>Add a receipt</h3>
@@ -3222,17 +3247,21 @@ function hsaView() {
   <div class="card">
     <div class="hsa-list-head">
       <h3>${HSA.selecting ? "Select receipts" : "Receipts"}</h3>
-      ${entries.length ? (HSA.selecting
+      ${visible.length ? (HSA.selecting
         ? `<div class="hsa-actions">
-             <button type="button" class="btn secondary small" id="hsa-select-all">${selCount === entries.length ? "Clear" : "Select all"}</button>
+             <button type="button" class="btn secondary small" id="hsa-select-all">${selCount === visible.length ? "Clear" : "Select all"}</button>
              <button type="button" class="btn secondary small" id="hsa-select-cancel">Cancel</button>
            </div>`
         : `<button type="button" class="btn secondary small" id="hsa-select-start">Select</button>`) : ""}
     </div>
-    ${rows || '<p class="small muted">No receipts logged yet. Add your first one on the Add receipt tab.</p>'}
+    ${entries.length ? `<div class="hsa-chips hsa-filter-chips">${filterChips}</div>` : ""}
+    ${rows || `<p class="small muted">${emptyMsg}</p>`}
     ${HSA.selecting ? `<div class="hsa-select-bar">
       <span class="small muted">${selCount} selected</span>
-      <button type="button" class="btn danger small" id="hsa-delete-selected" ${selCount ? "" : "disabled"}>Delete selected</button>
+      <div class="hsa-select-actions">
+        <button type="button" class="btn secondary small" id="hsa-mark-selected" ${markDisabled ? "disabled" : ""}>${markLabel}</button>
+        <button type="button" class="btn danger small" id="hsa-delete-selected" ${selCount ? "" : "disabled"}>Delete</button>
+      </div>
     </div>` : ""}
   </div>`;
   return `
@@ -3316,10 +3345,10 @@ function bindHsa() {
   });
   const selAll = $("#hsa-select-all");
   if (selAll) selAll.addEventListener("click", () => {
-    const list = hsaEntries();
-    const all = list.length && list.every(e => HSA.selected[e.id]);
+    const ids = $$("[data-hsa-select]").map(r => r.dataset.hsaSelect);
+    const all = ids.length && ids.every(id => HSA.selected[id]);
     HSA.selected = {};
-    if (!all) list.forEach(e => { HSA.selected[e.id] = true; });
+    if (!all) ids.forEach(id => { HSA.selected[id] = true; });
     render();
   });
   $$("[data-hsa-select]").forEach(row => row.addEventListener("click", () => {
@@ -3329,12 +3358,42 @@ function bindHsa() {
   }));
   const delSel = $("#hsa-delete-selected");
   if (delSel) delSel.addEventListener("click", () => hsaDeleteSelected());
-  $$("[data-hsa-reimb]").forEach(b => b.addEventListener("click", async () => {
-    const e = (S.hsaReceipts || []).find(x => String(x.id) === b.dataset.hsaReimb);
-    if (!e) return;
-    try { await colRef("hsaReceipts").doc(String(e.id)).update({ reimbursed: !e.reimbursed }); }
-    catch (err) { console.error("hsa reimburse", err); toast("Could not update that receipt."); }
+  const markSel = $("#hsa-mark-selected");
+  if (markSel) markSel.addEventListener("click", () => hsaMarkSelected());
+  $$("[data-hsa-filter]").forEach(b => b.addEventListener("click", () => {
+    HSA.filter = b.dataset.hsaFilter;
+    HSA.selected = {}; // never act on receipts the filter is hiding
+    render();
   }));
+}
+async function hsaMarkSelected() {
+  const selected = (S.hsaReceipts || []).filter(e => HSA.selected[e.id]);
+  const owed = selected.filter(e => e.paidWith !== "card" && !e.reimbursed);
+  const reimb = selected.filter(e => e.paidWith !== "card" && e.reimbursed);
+  const marking = owed.length > 0;
+  const targets = marking ? owed : reimb;
+  if (!targets.length) return;
+  const n = targets.length;
+  const total = targets.reduce((s, e) => s + (Number(e.amountCents) || 0), 0);
+  const ok = await confirmActionModal(
+    marking ? `Mark ${n} receipt${n === 1 ? "" : "s"} as reimbursed?`
+            : `Undo reimbursed for ${n} receipt${n === 1 ? "" : "s"}?`,
+    marking
+      ? `Total ${fmt(total)}. They stay in your list under the Reimbursed filter, and drop out of the owed total and future exports.`
+      : `Total ${fmt(total)}. They will count as owed again and show up in future exports.`,
+    marking ? "Mark reimbursed" : "Undo reimbursed");
+  if (!ok) return;
+  try {
+    await Promise.all(targets.map(e =>
+      colRef("hsaReceipts").doc(String(e.id)).update({ reimbursed: marking })));
+    HSA.selecting = false; HSA.selected = {};
+    toast(marking ? `Marked ${n} receipt${n === 1 ? "" : "s"} reimbursed.`
+                  : `Undid reimbursed for ${n} receipt${n === 1 ? "" : "s"}.`);
+    render();
+  } catch (err) {
+    console.error("hsa mark selected", err);
+    toast("Could not update those receipts.");
+  }
 }
 async function hsaDeleteSelected() {
   const entries = (S.hsaReceipts || []).filter(e => HSA.selected[e.id]);
