@@ -391,7 +391,7 @@
    cents. Formulas mirror check_seed.py exactly (baseline-verified).
    ===================================================================== */
 
-const APP_VERSION = "2027-01-01 · hsa-receipt-crop";
+const APP_VERSION = "2027-01-01 · hsa-pdf-fit";
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, el) => (el || document).querySelector(sel);
@@ -2815,9 +2815,14 @@ function hsaBase64Bytes(b64) {
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
 }
-/* Wrap JPEG bytes in a minimal one-page PDF (image embedded as-is). */
+/* Wrap JPEG bytes in a minimal one-page letter PDF (image embedded
+   as-is, scaled to fit inside 0.5in margins, centered, never
+   squashed: a tall receipt shrinks to page height, not stretched). */
 function hsaJpegToPdf(jpg, w, h) {
-  const pw = 612, ph = Math.min(792, Math.round(612 * h / w));
+  const pageW = 612, pageH = 792, margin = 36;
+  const scale = Math.min((pageW - 2 * margin) / w, (pageH - 2 * margin) / h);
+  const dw = Math.round(w * scale), dh = Math.round(h * scale);
+  const x = Math.round((pageW - dw) / 2), y = Math.round((pageH - dh) / 2);
   const enc = new TextEncoder();
   const parts = []; let len = 0; const offsets = [];
   const push = bytes => { parts.push(bytes); len += bytes.length; };
@@ -2826,14 +2831,14 @@ function hsaJpegToPdf(jpg, w, h) {
   const obj = (n, body) => { offsets[n] = len; pushStr(n + " 0 obj\n" + body + "\nendobj\n"); };
   obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
   obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-  obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] `
+  obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] `
     + `/Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>`);
   offsets[4] = len;
   pushStr(`4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} `
     + `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`);
   push(jpg);
   pushStr("\nendstream\nendobj\n");
-  const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im1 Do Q`;
+  const content = `q ${dw} 0 0 ${dh} ${x} ${y} cm /Im1 Do Q`;
   obj(5, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
   const xrefAt = len;
   let xref = "xref\n0 6\n0000000000 65535 f \n";
