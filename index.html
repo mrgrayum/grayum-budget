@@ -292,6 +292,18 @@
   .hsa-actions{display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;}
   .hsa-actions .btn.small{min-height:40px; padding:9px 14px;}
   .hsa-photo-name{font-size:13px; color:var(--green-d); font-weight:600; margin-top:6px; overflow-wrap:anywhere;}
+  .hsa-photo-ready{display:flex; gap:12px; align-items:flex-start; margin-bottom:8px;}
+  .hsa-photo-ready img{width:84px; height:auto; border-radius:8px; border:1px solid var(--line);}
+  .hsa-crop-stage{position:relative; touch-action:none; user-select:none; -webkit-user-select:none;
+    width:fit-content; max-width:100%; margin:0 auto; background:#111; border-radius:10px;}
+  .hsa-crop-stage img{display:block; max-width:100%; max-height:56vh; width:auto; height:auto;
+    border-radius:10px; pointer-events:none;}
+  .hsa-crop-stage svg{position:absolute; inset:0; width:100%; height:100%; pointer-events:none;}
+  .hsa-crop-stage polygon{fill:rgba(57,255,20,.14); stroke:#39ff14; stroke-width:3; vector-effect:non-scaling-stroke;}
+  .hsa-handle{position:absolute; width:34px; height:34px; margin:-17px 0 0 -17px; border-radius:50%;
+    background:rgba(255,255,255,.92); border:3px solid var(--green); box-shadow:0 1px 6px rgba(0,0,0,.4);
+    touch-action:none; cursor:grab; z-index:2;}
+  .hsa-view-img{display:block; width:100%; height:auto; border-radius:10px; border:1px solid var(--line);}
   @media print{
     nav.tabbar, header.topbar .who, .fab, .mvbtn, .star, .addrow, .no-print{display:none !important;}
     body{background:#fff;} main{padding:0;}
@@ -371,7 +383,6 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-storage-compat.js"></script>
 <script>
 "use strict";
 /* =====================================================================
@@ -380,7 +391,7 @@
    cents. Formulas mirror check_seed.py exactly (baseline-verified).
    ===================================================================== */
 
-const APP_VERSION = "2027-01-01 · hsa-tab";
+const APP_VERSION = "2027-01-01 · hsa-receipt-crop";
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, el) => (el || document).querySelector(sel);
@@ -2226,23 +2237,636 @@ function bindBackupImport() {
 /* ---------------- HSA receipt log (2027-01-01) ----------------
    Separate from the budget: entries live in their own Firestore
    collection (hsaReceipts) and never touch budget math, categories,
-   balances, or any existing collection. Receipt photos are converted
-   to PDF in the browser and stored in Firebase Storage under
-   receipts/hsa/ (covered by the existing storage.rules pattern).
-   Saving an entry never waits on the photo: if Storage is not enabled
-   or the upload fails, the entry still saves and the page explains
-   the one console step needed. */
+   balances, or any existing collection. Receipt photos are cropped
+   to the receipt in the browser, compressed to JPEG, and stored in
+   the hsaPhotos collection (one doc per entry, fetched on demand so
+   app loads stay light). No Firebase Storage: it needs the Blaze
+   plan, which Matt declined. PDFs are built from the stored photo
+   when he taps Receipt PDF. Saving an entry never waits on the
+   photo: if storing it fails, the entry still saves. */
 const HSA_PEOPLE = ["Matt", "Stephanie", "Hunter", "Tanner", "Brady", "Grayson", "Family"];
 const HSA = {
-  draft: null,        // form values, kept across re-renders
-  photoFile: null,    // chosen photo File, kept across re-renders
+  draft: null,      // form values, kept across re-renders
+  photo: null,      // encoded photo ready to save with the next entry
+  attachTo: null,   // entry id an Add-photo pick belongs to
   saving: false,
-  photoWarn: "",      // shown when a photo could not be stored
 };
 function hsaDraft() {
   if (!HSA.draft) HSA.draft = { date: todayStr(), person: "Family", what: "", store: "",
     amount: "", paidWith: "out", notes: "" };
   return HSA.draft;
+}
+/* Receipt detection + perspective warp (pure pixel math, no DOM).
+   img = { data: Uint8ClampedArray RGBA, w, h }. Quad = [TL,TR,BR,BL]
+   points {x,y} in image pixel coordinates. */
+
+function rcGray(img) {
+  const { data, w, h } = img;
+  const g = new Float32Array(w * h);
+  for (let i = 0, j = 0; i < data.length; i += 4, j++) {
+    g[j] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+  }
+  return g;
+}
+function rcBlur(src, w, h, r) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    let acc = 0; const row = y * w;
+    for (let x = -r; x <= r; x++) acc += src[row + Math.min(w - 1, Math.max(0, x))];
+    for (let x = 0; x < w; x++) {
+      tmp[row + x] = acc / (2 * r + 1);
+      const xa = Math.max(0, x - r), xb = Math.min(w - 1, x + r + 1);
+      acc += src[row + xb] - src[row + xa];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let acc = 0;
+    for (let y = -r; y <= r; y++) acc += tmp[Math.min(h - 1, Math.max(0, y)) * w + x];
+    for (let y = 0; y < h; y++) {
+      out[y * w + x] = acc / (2 * r + 1);
+      const ya = Math.max(0, y - r), yb = Math.min(h - 1, y + r + 1);
+      acc += tmp[yb * w + x] - tmp[ya * w + x];
+    }
+  }
+  return out;
+}
+function rcOtsu(vals, maxV) {
+  const hist = new Float64Array(256);
+  const scale = 255 / (maxV || 255);
+  for (let i = 0; i < vals.length; i++) {
+    let b = Math.round(vals[i] * scale);
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    hist[b]++;
+  }
+  const total = vals.length;
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sumB = 0, wB = 0, best = -1, thresh = 127;
+  for (let i = 0; i < 256; i++) {
+    wB += hist[i]; if (!wB) continue;
+    const wF = total - wB; if (!wF) break;
+    sumB += i * hist[i];
+    const mB = sumB / wB, mF = (sum - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > best) { best = between; thresh = i; }
+  }
+  return thresh / scale;
+}
+/* Largest 4-connected component of a 0/1 mask. Returns {area, pts}
+   where pts are the component's boundary-ish sample points (every
+   pixel of the component, capped by stride for hull speed). */
+function rcLargestComponent(mask, w, h) {
+  const seen = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  let best = null;
+  for (let start = 0; start < w * h; start++) {
+    if (!mask[start] || seen[start]) continue;
+    let sp = 0; stack[sp++] = start; seen[start] = 1;
+    const pts = [];
+    let area = 0;
+    while (sp > 0) {
+      const p = stack[--sp]; area++;
+      const x = p % w, y = (p / w) | 0;
+      pts.push(p);
+      if (x > 0 && mask[p - 1] && !seen[p - 1]) { seen[p - 1] = 1; stack[sp++] = p - 1; }
+      if (x < w - 1 && mask[p + 1] && !seen[p + 1]) { seen[p + 1] = 1; stack[sp++] = p + 1; }
+      if (y > 0 && mask[p - w] && !seen[p - w]) { seen[p - w] = 1; stack[sp++] = p - w; }
+      if (y < h - 1 && mask[p + w] && !seen[p + w]) { seen[p + w] = 1; stack[sp++] = p + w; }
+    }
+    if (!best || area > best.area) best = { area, pts };
+  }
+  if (!best) return null;
+  // Convert to xy points, striding so the hull stays fast.
+  const stride = Math.max(1, Math.floor(best.pts.length / 4000));
+  const xy = [];
+  for (let i = 0; i < best.pts.length; i += stride) {
+    const p = best.pts[i];
+    xy.push({ x: p % w, y: (p / w) | 0 });
+  }
+  return { area: best.area, xy };
+}
+function rcHull(points) {
+  const pts = points.slice().sort((a, b) => a.x - b.x || a.y - b.y);
+  if (pts.length < 3) return pts;
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [], upper = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop(); upper.pop();
+  return lower.concat(upper);
+}
+function rcPolyArea(pts) {
+  let a = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], q = pts[(i + 1) % pts.length];
+    a += p.x * q.y - q.x * p.y;
+  }
+  return Math.abs(a) / 2;
+}
+/* Approximate a convex hull (closed polygon) with 4 points via
+   Douglas-Peucker with growing epsilon; fall back to extreme points. */
+function rcApproxQuad(hull) {
+  if (hull.length === 4) return hull.slice();
+  if (hull.length < 4) return null;
+  const per = hull.reduce((s, p, i) => {
+    const q = hull[(i + 1) % hull.length];
+    return s + Math.hypot(q.x - p.x, q.y - p.y);
+  }, 0);
+  const dp = (pts, eps) => {
+    // open polyline Douglas-Peucker, keeps endpoints
+    if (pts.length <= 2) return pts.slice();
+    const a = pts[0], b = pts[pts.length - 1];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    let far = -1, farD = eps;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const d = Math.abs(dy * pts[i].x - dx * pts[i].y + b.x * a.y - b.y * a.x) / len;
+      if (d > farD) { farD = d; far = i; }
+    }
+    if (far < 0) return [a, b];
+    const left = dp(pts.slice(0, far + 1), eps);
+    const right = dp(pts.slice(far), eps);
+    return left.slice(0, -1).concat(right);
+  };
+  for (let f = 0.005; f <= 0.25; f += 0.005) {
+    const eps = per * f;
+    // split closed hull at two far-apart anchor points, DP each chain
+    let ai = 0, bi = 0, bd = -1;
+    for (let i = 0; i < hull.length; i++) for (let j = i + 1; j < hull.length; j++) {
+      const d = Math.hypot(hull[i].x - hull[j].x, hull[i].y - hull[j].y);
+      if (d > bd) { bd = d; ai = i; bi = j; }
+    }
+    const chain1 = [], chain2 = [];
+    for (let i = ai; ; i = (i + 1) % hull.length) { chain1.push(hull[i]); if (i === bi) break; }
+    for (let i = bi; ; i = (i + 1) % hull.length) { chain2.push(hull[i]); if (i === ai) break; }
+    const approx = dp(chain1, eps).slice(0, -1).concat(dp(chain2, eps).slice(0, -1));
+    if (approx.length === 4) return approx;
+    if (approx.length < 4) break;
+  }
+  // Extreme-points fallback
+  let tl = hull[0], br = hull[0], tr = hull[0], bl = hull[0];
+  for (const p of hull) {
+    if (p.x + p.y < tl.x + tl.y) tl = p;
+    if (p.x + p.y > br.x + br.y) br = p;
+    if (p.x - p.y > tr.x - tr.y) tr = p;
+    if (p.x - p.y < bl.x - bl.y) bl = p;
+  }
+  const quad = [tl, tr, br, bl];
+  return new Set(quad).size === 4 ? quad : null;
+}
+function rcOrderQuad(pts) {
+  const cx = pts.reduce((s, p) => s + p.x, 0) / 4;
+  const cy = pts.reduce((s, p) => s + p.y, 0) / 4;
+  const sorted = pts.slice().sort((a, b) =>
+    Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+  // sorted is clockwise or ccw starting somewhere; rotate so first is TL-ish
+  let start = 0, best = Infinity;
+  sorted.forEach((p, i) => { if (p.x + p.y < best) { best = p.x + p.y; start = i; } });
+  const rot = sorted.slice(start).concat(sorted.slice(0, start));
+  // Ensure order is TL,TR,BR,BL (clockwise in image coords, y down):
+  // cross product of TL->next and TL->prev should be positive for TR next.
+  const [a, b, , d] = rot;
+  const cross = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x);
+  return cross > 0 ? rot : [rot[0], rot[3], rot[2], rot[1]];
+}
+function rcQuadValid(quad, w, h) {
+  if (!quad || quad.length !== 4) return false;
+  const area = rcPolyArea(quad);
+  const frac = area / (w * h);
+  if (frac < 0.08 || frac > 0.985) return false;
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const top = dist(quad[0], quad[1]), right = dist(quad[1], quad[2]);
+  const bottom = dist(quad[2], quad[3]), left = dist(quad[3], quad[0]);
+  if (Math.min(top, right, bottom, left) < 24) return false;
+  const qw = (top + bottom) / 2, qh = (left + right) / 2;
+  const aspect = qw / qh;
+  if (aspect < 0.15 || aspect > 3.2) return false;
+  // convexity: all cross products same sign
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = quad[i], b = quad[(i + 1) % 4], c = quad[(i + 2) % 4];
+    const cr = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (Math.abs(cr) < 1e-6) return false;
+    if (sign === 0) sign = Math.sign(cr);
+    else if (Math.sign(cr) !== sign) return false;
+  }
+  return true;
+}
+function rcDownscale(img, maxDim) {
+  const { data, w, h } = img;
+  const scale = Math.min(1, maxDim / Math.max(w, h));
+  if (scale === 1) return { img, scale: 1 };
+  const nw = Math.max(1, Math.round(w * scale)), nh = Math.max(1, Math.round(h * scale));
+  const out = new Uint8ClampedArray(nw * nh * 4);
+  for (let y = 0; y < nh; y++) {
+    const sy = Math.min(h - 1, Math.floor(y / scale));
+    for (let x = 0; x < nw; x++) {
+      const sx = Math.min(w - 1, Math.floor(x / scale));
+      const si = (sy * w + sx) * 4, di = (y * nw + x) * 4;
+      out[di] = data[si]; out[di + 1] = data[si + 1];
+      out[di + 2] = data[si + 2]; out[di + 3] = 255;
+    }
+  }
+  return { img: { data: out, w: nw, h: nh }, scale };
+}
+/* Detect the receipt quad. Returns [TL,TR,BR,BL] in img coordinates,
+   or null when nothing plausible was found. */
+function rcDetectQuad(img) {
+  const { img: small, scale } = rcDownscale(img, 480);
+  const { w, h } = small;
+  const gray = rcBlur(rcGray(small), w, h, 2);
+  const candidates = [];
+  // Strategy A: bright paper region
+  {
+    const t = rcOtsu(gray, 255);
+    const mask = new Uint8Array(w * h);
+    let count = 0;
+    for (let i = 0; i < w * h; i++) if (gray[i] > t) { mask[i] = 1; count++; }
+    const frac = count / (w * h);
+    if (frac > 0.03 && frac < 0.95) {
+      const comp = rcLargestComponent(mask, w, h);
+      if (comp && comp.area > w * h * 0.05) {
+        const hull = rcHull(comp.xy);
+        const quad = rcApproxQuad(hull);
+        if (quad) {
+          const ordered = rcOrderQuad(quad);
+          if (rcQuadValid(ordered, w, h)) {
+            const fill = comp.area / Math.max(1, rcPolyArea(ordered));
+            candidates.push({ quad: ordered, score: fill > 0.6 ? 3 : 1, fill });
+          }
+        }
+      }
+    }
+  }
+  // Strategy B: strong edges (receipt border), dilated then largest blob
+  {
+    const mag = new Float32Array(w * h);
+    let maxMag = 0;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        const gx = -gray[i - w - 1] - 2 * gray[i - 1] - gray[i + w - 1]
+                   + gray[i - w + 1] + 2 * gray[i + 1] + gray[i + w + 1];
+        const gy = -gray[i - w - 1] - 2 * gray[i - w] - gray[i - w + 1]
+                   + gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1];
+        const m = Math.hypot(gx, gy);
+        mag[i] = m; if (m > maxMag) maxMag = m;
+      }
+    }
+    if (maxMag > 40) {
+      const t = Math.max(rcOtsu(mag, maxMag), maxMag * 0.12);
+      let mask = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i++) if (mag[i] > t) mask[i] = 1;
+      // dilate twice to connect the border into one component
+      for (let pass = 0; pass < 2; pass++) {
+        const dil = new Uint8Array(mask);
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          if (mask[i]) continue;
+          if ((x > 0 && mask[i - 1]) || (x < w - 1 && mask[i + 1]) ||
+              (y > 0 && mask[i - w]) || (y < h - 1 && mask[i + w])) dil[i] = 1;
+        }
+        mask = dil;
+      }
+      const comp = rcLargestComponent(mask, w, h);
+      if (comp && comp.area > w * h * 0.01) {
+        const hull = rcHull(comp.xy);
+        const quad = rcApproxQuad(hull);
+        if (quad) {
+          const ordered = rcOrderQuad(quad);
+          if (rcQuadValid(ordered, w, h)) {
+            candidates.push({ quad: ordered, score: 2, fill: 0 });
+          }
+        }
+      }
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  const q = candidates[0].quad;
+  // Paper is brighter than its surroundings. A quad whose inside is no
+  // brighter than the outside is background texture, not a receipt:
+  // reject it so the UI falls back to manual corner placement.
+  {
+    const inQuad = p => {
+      let sign = 0;
+      for (let i = 0; i < 4; i++) {
+        const a = q[i], b = q[(i + 1) % 4];
+        const cr = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if (Math.abs(cr) < 1e-9) continue;
+        if (!sign) sign = Math.sign(cr);
+        else if (Math.sign(cr) !== sign) return false;
+      }
+      return true;
+    };
+    let inSum = 0, inN = 0, outSum = 0, outN = 0;
+    for (let y = 0; y < h; y += 3) for (let x = 0; x < w; x += 3) {
+      const v = gray[y * w + x];
+      if (inQuad({ x, y })) { inSum += v; inN++; } else { outSum += v; outN++; }
+    }
+    if (!inN || !outN || inSum / inN - outSum / outN < 10) return null;
+  }
+  return q.map(p => ({ x: p.x / scale, y: p.y / scale }));
+}
+/* Solve homography mapping src quad -> dst rect corners, return
+   function mapping dst (x,y) back to src (x,y) for sampling. */
+function rcHomographyInverse(quad, outW, outH) {
+  const dst = [{ x: 0, y: 0 }, { x: outW - 1, y: 0 },
+               { x: outW - 1, y: outH - 1 }, { x: 0, y: outH - 1 }];
+  // Solve for H (3x3, h33=1) with dst = H * src... we want inverse map:
+  // build system for Hinv where src = Hinv * dst.
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const { x: u, y: v } = dst[i];
+    const { x, y } = quad[i];
+    A.push([u, v, 1, 0, 0, 0, -u * x, -v * x]); b.push(x);
+    A.push([0, 0, 0, u, v, 1, -u * y, -v * y]); b.push(y);
+  }
+  // Gaussian elimination
+  const n = 8;
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++)
+      if (Math.abs(A[r][col]) > Math.abs(A[piv][col])) piv = r;
+    if (Math.abs(A[piv][col]) < 1e-12) return null;
+    [A[col], A[piv]] = [A[piv], A[col]];
+    [b[col], b[piv]] = [b[piv], b[col]];
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = A[r][col] / A[col][col];
+      if (!f) continue;
+      for (let c = col; c < n; c++) A[r][c] -= f * A[col][c];
+      b[r] -= f * b[col];
+    }
+  }
+  const h = b.map((v, i) => v / A[i][i]);
+  return (u, v) => {
+    const den = h[6] * u + h[7] * v + 1;
+    return {
+      x: (h[0] * u + h[1] * v + h[2]) / den,
+      y: (h[3] * u + h[4] * v + h[5]) / den,
+    };
+  };
+}
+/* Warp the quad region of img into a flat rectangle.
+   Returns {data,w,h} RGBA, long edge capped at maxDim. */
+function rcWarp(img, quad, maxDim) {
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  let outW = Math.round((dist(quad[0], quad[1]) + dist(quad[3], quad[2])) / 2);
+  let outH = Math.round((dist(quad[0], quad[3]) + dist(quad[1], quad[2])) / 2);
+  outW = Math.max(50, outW); outH = Math.max(50, outH);
+  const scale = Math.min(1, (maxDim || 1600) / Math.max(outW, outH));
+  outW = Math.max(50, Math.round(outW * scale));
+  outH = Math.max(50, Math.round(outH * scale));
+  const inv = rcHomographyInverse(quad, outW, outH);
+  if (!inv) return null;
+  const { data, w, h } = img;
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  for (let v = 0; v < outH; v++) {
+    for (let u = 0; u < outW; u++) {
+      const p = inv(u, v);
+      const x0 = Math.floor(p.x), y0 = Math.floor(p.y);
+      const fx = p.x - x0, fy = p.y - y0;
+      const di = (v * outW + u) * 4;
+      for (let c = 0; c < 3; c++) {
+        let val = 0;
+        const sample = (xx, yy) => {
+          xx = Math.min(w - 1, Math.max(0, xx));
+          yy = Math.min(h - 1, Math.max(0, yy));
+          return data[(yy * w + xx) * 4 + c];
+        };
+        val = sample(x0, y0) * (1 - fx) * (1 - fy) + sample(x0 + 1, y0) * fx * (1 - fy)
+            + sample(x0, y0 + 1) * (1 - fx) * fy + sample(x0 + 1, y0 + 1) * fx * fy;
+        out[di + c] = val;
+      }
+      out[di + 3] = 255;
+    }
+  }
+  return { data: out, w: outW, h: outH };
+}
+/* ---- receipt photo: decode, smart-crop, store in Firestore ---- */
+async function hsaDecodePhoto(file) {
+  let bmp = null;
+  try { bmp = await createImageBitmap(file, { imageOrientation: "from-image" }); }
+  catch (e) { bmp = null; }
+  let srcW, srcH, draw, revoke = null;
+  if (bmp) {
+    srcW = bmp.width; srcH = bmp.height;
+    draw = (ctx, w, h) => ctx.drawImage(bmp, 0, 0, w, h);
+  } else {
+    const url = URL.createObjectURL(file);
+    revoke = () => URL.revokeObjectURL(url);
+    const img = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i); i.onerror = rej; i.src = url;
+    });
+    srcW = img.naturalWidth; srcH = img.naturalHeight;
+    draw = (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h);
+  }
+  const scale = Math.min(1, 2000 / Math.max(srcW, srcH));
+  const w = Math.max(1, Math.round(srcW * scale));
+  const h = Math.max(1, Math.round(srcH * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  draw(ctx, w, h);
+  if (revoke) revoke();
+  if (bmp && bmp.close) bmp.close();
+  const idata = ctx.getImageData(0, 0, w, h);
+  return { canvas, img: { data: idata.data, w, h } };
+}
+async function hsaPickPhoto(file, attachToId) {
+  try {
+    const decoded = await hsaDecodePhoto(file);
+    hsaOpenCrop(decoded, attachToId);
+  } catch (err) {
+    console.error("hsa photo decode", err);
+    toast("That photo could not be opened.");
+  }
+}
+function hsaOpenCrop(decoded, attachToId) {
+  const { canvas, img } = decoded;
+  let quad = rcDetectQuad(img);
+  const detected = !!quad;
+  if (!quad) {
+    const mx = img.w * 0.08, my = img.h * 0.08;
+    quad = [{ x: mx, y: my }, { x: img.w - mx, y: my },
+            { x: img.w - mx, y: img.h - my }, { x: mx, y: img.h - my }];
+  }
+  openModal(`<h2>Crop to the receipt</h2>
+    <p class="small muted">${detected
+      ? "I outlined what looks like the receipt. Drag the corners if they're off."
+      : "Drag the corners to the edges of the receipt."}</p>
+    <div class="hsa-crop-stage" id="hsa-crop-stage">
+      <img id="hsa-crop-img" alt="Receipt photo">
+      <svg viewBox="0 0 ${img.w} ${img.h}" preserveAspectRatio="none">
+        <polygon id="hsa-crop-poly" points=""></polygon>
+      </svg>
+      ${quad.map((p, i) => `<div class="hsa-handle" data-h="${i}"></div>`).join("")}
+    </div>
+    <div class="actions">
+      <button class="btn secondary" data-close>Cancel</button>
+      <button class="btn secondary" id="hsa-crop-full">Full photo</button>
+      <button class="btn" id="hsa-crop-use">Use crop</button>
+    </div>`);
+  const stage = $("#hsa-crop-stage");
+  $("#hsa-crop-img").src = canvas.toDataURL("image/jpeg", 0.85);
+  const poly = $("#hsa-crop-poly");
+  const handles = $$(".hsa-handle", stage);
+  const paint = () => {
+    poly.setAttribute("points", quad.map(p => `${p.x},${p.y}`).join(" "));
+    handles.forEach((el, i) => {
+      el.style.left = (100 * quad[i].x / img.w) + "%";
+      el.style.top = (100 * quad[i].y / img.h) + "%";
+    });
+  };
+  paint();
+  handles.forEach((el, i) => {
+    el.addEventListener("pointerdown", ev => {
+      ev.preventDefault();
+      try { el.setPointerCapture(ev.pointerId); } catch (e) {}
+      const move = e2 => {
+        const r = stage.getBoundingClientRect();
+        quad[i] = {
+          x: Math.min(img.w, Math.max(0, (e2.clientX - r.left) / r.width * img.w)),
+          y: Math.min(img.h, Math.max(0, (e2.clientY - r.top) / r.height * img.h)),
+        };
+        paint();
+      };
+      const up = () => {
+        el.removeEventListener("pointermove", move);
+        el.removeEventListener("pointerup", up);
+        el.removeEventListener("pointercancel", up);
+      };
+      el.addEventListener("pointermove", move);
+      el.addEventListener("pointerup", up);
+      el.addEventListener("pointercancel", up);
+    });
+  });
+  bindModalClose();
+  $("#hsa-crop-full").addEventListener("click", async () => {
+    closeModal();
+    await hsaFinishPhoto(rcDownscale(img, 1600).img, attachToId);
+  });
+  $("#hsa-crop-use").addEventListener("click", async () => {
+    closeModal();
+    const warped = rcWarp(img, rcOrderQuad(quad), 1600) || rcDownscale(img, 1600).img;
+    await hsaFinishPhoto(warped, attachToId);
+  });
+}
+/* Encode an RGBA image as JPEG base64, stepping quality/size down
+   until it fits comfortably in one Firestore document (1 MiB cap). */
+async function hsaEncodeJpeg(img) {
+  let cur = img;
+  for (const q of [0.82, 0.72, 0.62, 0.52]) {
+    const canvas = document.createElement("canvas");
+    canvas.width = cur.w; canvas.height = cur.h;
+    canvas.getContext("2d").putImageData(
+      new ImageData(cur.data, cur.w, cur.h), 0, 0);
+    const blob = await new Promise(r => canvas.toBlob(r, "image/jpeg", q));
+    if (!blob) return null;
+    const dataUrl = await new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result); fr.onerror = rej;
+      fr.readAsDataURL(blob);
+    });
+    const base64 = String(dataUrl).split(",")[1] || "";
+    if (base64.length <= 900000 || q === 0.52) {
+      return { base64, w: cur.w, h: cur.h, bytes: blob.size };
+    }
+    cur = rcDownscale(cur, Math.round(Math.max(cur.w, cur.h) * 0.8)).img;
+  }
+  return null;
+}
+async function hsaFinishPhoto(img, attachToId) {
+  const encoded = await hsaEncodeJpeg(img);
+  if (!encoded) { toast("That photo could not be processed."); return; }
+  if (attachToId) {
+    try {
+      await colRef("hsaPhotos").doc(String(attachToId)).set({
+        jpeg: encoded.base64, w: encoded.w, h: encoded.h,
+        createdAt: new Date().toISOString(),
+      });
+      await colRef("hsaReceipts").doc(String(attachToId)).update({ hasPhoto: true });
+      toast("Photo attached.");
+    } catch (err) {
+      console.error("hsa attach photo", err);
+      toast("The photo could not be stored.");
+    }
+  } else {
+    HSA.photo = encoded;
+    toast("Photo ready. It will save with the receipt.");
+    render();
+  }
+}
+async function hsaFetchPhoto(entryId) {
+  const snap = await colRef("hsaPhotos").doc(String(entryId)).get();
+  return snap.exists ? snap.data() : null;
+}
+function hsaBase64Bytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+/* Wrap JPEG bytes in a minimal one-page PDF (image embedded as-is). */
+function hsaJpegToPdf(jpg, w, h) {
+  const pw = 612, ph = Math.min(792, Math.round(612 * h / w));
+  const enc = new TextEncoder();
+  const parts = []; let len = 0; const offsets = [];
+  const push = bytes => { parts.push(bytes); len += bytes.length; };
+  const pushStr = str => push(enc.encode(str));
+  pushStr("%PDF-1.4\n");
+  const obj = (n, body) => { offsets[n] = len; pushStr(n + " 0 obj\n" + body + "\nendobj\n"); };
+  obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+  obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+  obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] `
+    + `/Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>`);
+  offsets[4] = len;
+  pushStr(`4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} `
+    + `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`);
+  push(jpg);
+  pushStr("\nendstream\nendobj\n");
+  const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im1 Do Q`;
+  obj(5, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  const xrefAt = len;
+  let xref = "xref\n0 6\n0000000000 65535 f \n";
+  for (let n = 1; n <= 5; n++) xref += String(offsets[n]).padStart(10, "0") + " 00000 n \n";
+  pushStr(xref + `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF`);
+  return new Blob(parts, { type: "application/pdf" });
+}
+async function hsaEntryPdf(entry) {
+  const photo = await hsaFetchPhoto(entry.id).catch(() => null);
+  if (!photo || !photo.jpeg) { toast("No photo stored for that receipt."); return; }
+  const pdf = hsaJpegToPdf(hsaBase64Bytes(photo.jpeg), photo.w, photo.h);
+  const name = `hsa-receipt-${entry.date || todayStr()}.pdf`;
+  const file = new File([pdf], name, { type: "application/pdf" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); return; }
+    catch (e) { if (e && e.name === "AbortError") return; }
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(pdf); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+async function hsaViewPhoto(entry) {
+  const photo = await hsaFetchPhoto(entry.id).catch(() => null);
+  if (!photo || !photo.jpeg) { toast("No photo stored for that receipt."); return; }
+  openModal(`<h2>${esc(entry.what || "Receipt")}</h2>
+    <img class="hsa-view-img" src="data:image/jpeg;base64,${photo.jpeg}" alt="Receipt photo">
+    <div class="actions">
+      <button class="btn secondary" data-close>Close</button>
+      <button class="btn" id="hsa-view-pdf">Receipt PDF</button>
+    </div>`);
+  bindModalClose();
+  $("#hsa-view-pdf").addEventListener("click", () => hsaEntryPdf(entry));
 }
 function hsaEntries() {
   return (S.hsaReceipts || []).slice().sort((a, b) =>
@@ -2279,11 +2903,15 @@ function hsaView() {
     const notes = e.notes ? `<div class="meta">${esc(e.notes)}</div>` : "";
     const reimbBtn = e.paidWith !== "card"
       ? `<button type="button" class="btn secondary small" data-hsa-reimb="${esc(e.id)}">${e.reimbursed ? "Undo reimbursed" : "Mark reimbursed"}</button>` : "";
+    const photoBtns = e.hasPhoto
+      ? `<button type="button" class="btn secondary small" data-hsa-view="${esc(e.id)}">View photo</button>
+         <button type="button" class="btn secondary small" data-hsa-pdf="${esc(e.id)}">Receipt PDF</button>`
+      : `<button type="button" class="btn secondary small" data-hsa-addphoto="${esc(e.id)}">Add photo</button>`;
     return `<div class="hsa-entry">
       <div class="grow">
         <div class="what">${esc(e.what || "")}${tag}</div>
         <div class="meta">${meta}</div>${notes}${pdf}
-        <div class="hsa-actions">${reimbBtn}
+        <div class="hsa-actions">${reimbBtn}${photoBtns}
           <button type="button" class="btn secondary small" data-hsa-del="${esc(e.id)}">Delete</button>
         </div>
       </div>
@@ -2296,7 +2924,6 @@ function hsaView() {
     <div class="val">${fmt(owed)}</div>
     <div class="sub">${owedCount ? owedCount + (owedCount === 1 ? " receipt" : " receipts") + " paid out of pocket, not yet reimbursed" : "Nothing waiting to be reimbursed"}</div>
   </div>
-  ${HSA.photoWarn ? `<div class="notice">${esc(HSA.photoWarn)}</div>` : ""}
   <div class="card hsa-form">
     <h3>Add a receipt</h3>
     <div class="field"><label>Who was it for?</label>
@@ -2314,10 +2941,19 @@ function hsaView() {
         <button type="button" class="hsa-chip${d.paidWith !== "card" ? " on" : ""}" data-hsa-paid="out">Out of pocket</button>
         <button type="button" class="hsa-chip${d.paidWith === "card" ? " on" : ""}" data-hsa-paid="card">HSA card</button>
       </div></div>
-    <div class="field"><label for="hsa-photo">Receipt photo (optional, saved as PDF)</label>
+    <div class="field"><label for="hsa-photo">Receipt photo (optional)</label>
+      ${HSA.photo ? `<div class="hsa-photo-ready">
+          <img src="data:image/jpeg;base64,${HSA.photo.base64}" alt="Receipt photo preview">
+          <div>
+            <div class="hsa-photo-name">Photo ready to save with this receipt</div>
+            <div class="hsa-actions">
+              <button type="button" class="btn secondary small" id="hsa-photo-remove">Remove</button>
+            </div>
+          </div>
+        </div>` : ""}
       <div class="filepick"><input type="file" id="hsa-photo" accept="image/*"></div>
-      ${HSA.photoFile ? `<div class="hsa-photo-name">Photo ready: ${esc(HSA.photoFile.name)}</div>` : ""}
     </div>
+    <input type="file" id="hsa-photo-attach" accept="image/*" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none">
     <div class="field"><label for="hsa-notes">Notes (optional)</label>
       <textarea id="hsa-notes" rows="2" placeholder="Anything worth remembering">${esc(d.notes)}</textarea></div>
     <button type="button" class="btn hsa-save" id="hsa-save" ${HSA.saving ? "disabled" : ""}>${HSA.saving ? "Saving..." : "Save receipt"}</button>
@@ -2346,9 +2982,33 @@ function bindHsa() {
   const photo = $("#hsa-photo");
   if (photo) photo.addEventListener("change", () => {
     keep();
-    HSA.photoFile = photo.files && photo.files[0] ? photo.files[0] : null;
-    render();
+    const f = photo.files && photo.files[0];
+    photo.value = "";
+    if (f) hsaPickPhoto(f, null);
   });
+  const photoRemove = $("#hsa-photo-remove");
+  if (photoRemove) photoRemove.addEventListener("click", () => {
+    keep(); HSA.photo = null; render();
+  });
+  const attach = $("#hsa-photo-attach");
+  if (attach) attach.addEventListener("change", () => {
+    const f = attach.files && attach.files[0];
+    attach.value = "";
+    if (f && HSA.attachTo) hsaPickPhoto(f, HSA.attachTo);
+  });
+  $$("[data-hsa-addphoto]").forEach(b => b.addEventListener("click", () => {
+    HSA.attachTo = b.dataset.hsaAddphoto;
+    const el = $("#hsa-photo-attach");
+    if (el) el.click();
+  }));
+  $$("[data-hsa-view]").forEach(b => b.addEventListener("click", () => {
+    const e = (S.hsaReceipts || []).find(x => String(x.id) === b.dataset.hsaView);
+    if (e) hsaViewPhoto(e);
+  }));
+  $$("[data-hsa-pdf]").forEach(b => b.addEventListener("click", () => {
+    const e = (S.hsaReceipts || []).find(x => String(x.id) === b.dataset.hsaPdf);
+    if (e) hsaEntryPdf(e);
+  }));
   const save = $("#hsa-save");
   if (save) save.addEventListener("click", () => { keep(); hsaSave(); });
   $$("[data-hsa-reimb]").forEach(b => b.addEventListener("click", async () => {
@@ -2363,9 +3023,7 @@ function bindHsa() {
     if (!confirm(`Delete this receipt? ${e.what || ""} ${fmt(Number(e.amountCents) || 0)}`)) return;
     try {
       await colRef("hsaReceipts").doc(String(e.id)).delete();
-      if (e.receiptPath && window.firebase && firebase.storage) {
-        firebase.storage().ref(e.receiptPath).delete().catch(() => {});
-      }
+      colRef("hsaPhotos").doc(String(e.id)).delete().catch(() => {});
       toast("Receipt deleted.");
     } catch (err) { console.error("hsa delete", err); toast("Could not delete that receipt."); }
   }));
@@ -2396,79 +3054,25 @@ async function hsaSave() {
   }
   // Entry is saved. Photo is best-effort and never blocks the save.
   let photoMsg = "";
-  if (HSA.photoFile) {
+  if (HSA.photo) {
     try {
-      const pdf = await hsaPhotoToPdf(HSA.photoFile);
-      if (!window.firebase || !firebase.storage) throw new Error("storage-sdk-missing");
-      const path = "receipts/hsa/" + ref.id + ".pdf";
-      const snap = await firebase.storage().ref(path).put(pdf, { contentType: "application/pdf" });
-      const url = await snap.ref.getDownloadURL();
-      await ref.update({ receiptPath: path, receiptUrl: url });
+      await colRef("hsaPhotos").doc(ref.id).set({
+        jpeg: HSA.photo.base64, w: HSA.photo.w, h: HSA.photo.h,
+        createdAt: new Date().toISOString(),
+      });
+      await ref.update({ hasPhoto: true });
     } catch (err) {
       console.error("hsa photo", err);
-      photoMsg = "Receipt saved, but the photo could not be stored. Photo storage may need "
-        + "enabling: in the Firebase console for grayum-budget, open Build, then Storage, "
-        + "then Get started, and publish the storage rules. The entry itself is safe.";
+      photoMsg = "Receipt saved, but the photo could not be stored.";
     }
   }
-  HSA.photoWarn = photoMsg;
-  HSA.photoFile = null;
+  HSA.photo = null;
   HSA.draft = { date: todayStr(), person: d.person, what: "", store: "",
     amount: "", paidWith: d.paidWith, notes: "" };
   HSA.saving = false;
-  toast(photoMsg ? "Receipt saved. Photo not stored." : "Receipt saved.");
+  toast(photoMsg || "Receipt saved.");
   render();
 }
-/* Convert a receipt photo to a one-page PDF in the browser: decode,
-   downscale to at most 1600px, re-encode as JPEG, wrap in a minimal
-   PDF with the JPEG embedded as-is (DCTDecode). */
-async function hsaPhotoToPdf(file) {
-  const url = URL.createObjectURL(file);
-  try {
-    const img = await new Promise((resolve, reject) => {
-      const i = new Image();
-      i.onload = () => resolve(i);
-      i.onerror = reject;
-      i.src = url;
-    });
-    const scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
-    const w = Math.max(1, Math.round(img.naturalWidth * scale));
-    const h = Math.max(1, Math.round(img.naturalHeight * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = w; canvas.height = h;
-    canvas.getContext("2d").drawImage(img, 0, 0, w, h);
-    const jpeg = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.82));
-    if (!jpeg) throw new Error("jpeg-encode-failed");
-    const jpg = new Uint8Array(await jpeg.arrayBuffer());
-    // Page size in points, image aspect preserved, fit inside Letter.
-    const pw = 612, ph = Math.min(792, Math.round(612 * h / w));
-    const enc = new TextEncoder();
-    const parts = []; let len = 0; const offsets = [];
-    const push = bytes => { parts.push(bytes); len += bytes.length; };
-    const pushStr = str => push(enc.encode(str));
-    pushStr("%PDF-1.4\n");
-    const obj = (n, body) => { offsets[n] = len; pushStr(n + " 0 obj\n" + body + "\nendobj\n"); };
-    obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
-    obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] `
-      + `/Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>`);
-    offsets[4] = len;
-    pushStr(`4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} `
-      + `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`);
-    push(jpg);
-    pushStr("\nendstream\nendobj\n");
-    const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im1 Do Q`;
-    obj(5, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
-    const xrefAt = len;
-    let xref = "xref\n0 6\n0000000000 65535 f \n";
-    for (let n = 1; n <= 5; n++) xref += String(offsets[n]).padStart(10, "0") + " 00000 n \n";
-    pushStr(xref + `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF`);
-    return new Blob(parts, { type: "application/pdf" });
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
 function bindView(flows) {
   $$(".planned-edit").forEach(inp => {
     const line = lineById(Number(inp.dataset.line));
@@ -2991,11 +3595,21 @@ function buildBackup() {
     recurring: sortedById(S.recurring), statementImports: sortedById(S.statementImports),
     statementRows: sortedById(S.statementRows), merchantMappings: sortedById(S.merchantMappings),
     budgetMoves: sortedById(S.budgetMoves),
+    hsaReceipts: (S.hsaReceipts || []).slice(),
   };
 }
-function exportBackup() {
-  download(`budget-backup-${todayStr()}.json`, JSON.stringify(buildBackup(), null, 2), "application/json");
-  toast("Backup downloaded");
+async function exportBackup() {
+  const backup = buildBackup();
+  let photoNote = "";
+  try {
+    const snap = await colRef("hsaPhotos").get();
+    backup.hsaPhotos = snap.docs.map(d => Object.assign({ id: d.id }, d.data()));
+  } catch (err) {
+    console.error("backup hsa photos", err);
+    photoNote = " (HSA photos could not be loaded, so they are not in this backup)";
+  }
+  download(`budget-backup-${todayStr()}.json`, JSON.stringify(backup, null, 2), "application/json");
+  toast("Backup downloaded" + photoNote);
 }
 /* In-page restore confirmation — deliberately NOT a native dialog:
    automated browsers dismiss those, which silently cancelled the restore.
@@ -3042,18 +3656,30 @@ async function handleBackupFile(file) {
     toast("That doesn't look like a budget backup"); return;
   }
   if (!(await confirmBackupRestore())) return;
+  // Older backups have no HSA data: only wipe/restore HSA entries when
+  // the backup actually carries them.
+  const colls = COLLECTIONS.filter(c => c !== "hsaReceipts" || Array.isArray(data.hsaReceipts));
   const ops = [];
-  COLLECTIONS.forEach(coll => S[coll].forEach(doc => ops.push({ type: "delete", coll, id: doc.id })));
+  colls.forEach(coll => S[coll].forEach(doc => ops.push({ type: "delete", coll, id: doc.id })));
   Object.keys(S.months).forEach(m => ops.push({ type: "delete", coll: "months", id: m }));
   const counters = {};
-  COLLECTIONS.forEach(coll => {
+  colls.forEach(coll => {
     const rows = Array.isArray(data[coll]) ? data[coll] : [];
-    counters[coll] = rows.reduce((mx, r) => Math.max(mx, r.id || 0), 0) + 1;
+    counters[coll] = rows.reduce((mx, r) => Math.max(mx, Number(r.id) || 0), 0) + 1;
     rows.forEach(r => ops.push({ type: "set", coll, id: r.id, data: r }));
   });
   (Array.isArray(data.months) ? data.months : []).forEach(mo =>
     ops.push({ type: "set", coll: "months", id: mo.month, data: { month: mo.month, closed: !!mo.closed, memo: mo.memo || "" } }));
   await batchWrite(ops);
+  if (Array.isArray(data.hsaPhotos)) {
+    const existing = await colRef("hsaPhotos").get();
+    const photoOps = existing.docs.map(d => ({ type: "delete", coll: "hsaPhotos", id: d.id }));
+    data.hsaPhotos.forEach(p => {
+      const { id, ...rest } = p;
+      if (id) photoOps.push({ type: "set", coll: "hsaPhotos", id, data: rest });
+    });
+    await batchWrite(photoOps);
+  }
   await db.collection("meta").doc("counters").set(counters);
   UI.month = activeMonth();
   toast("Backup restored");
