@@ -309,6 +309,22 @@
     border-radius:12px; padding:13px 10px; font-size:15px; font-weight:700; min-height:48px;}
   .hsa-subtab.on{background:var(--green); border-color:var(--green); color:#fff;}
   .hsa-export{width:100%; padding:15px 16px; font-size:16px; border-radius:12px; margin:0 0 14px;}
+  .hsa-list-head{display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;}
+  .hsa-list-head h3{margin:0;}
+  .hsa-list-head .hsa-actions{margin:0;}
+  .hsa-entry .hsa-check{flex:0 0 auto; width:26px; height:26px; border-radius:50%;
+    border:2px solid var(--line); display:flex; align-items:center; justify-content:center;
+    font-size:15px; font-weight:800; color:#fff; margin-top:2px;}
+  .hsa-entry.selected .hsa-check{background:var(--red); border-color:var(--red);}
+  .hsa-entry.selecting{cursor:pointer; padding-left:8px; padding-right:8px;}
+  .hsa-entry.selected{background:rgba(200,40,40,.05); border-radius:10px;}
+  .hsa-select-bar{display:flex; align-items:center; justify-content:space-between; gap:8px;
+    margin-top:12px; padding-top:12px; border-top:1px solid var(--line);}
+  .hsa-range-btn{display:flex; width:100%; align-items:center; justify-content:space-between;
+    gap:8px; text-align:left; margin-top:8px; padding:14px; border:1.5px solid var(--line);
+    background:#fff; border-radius:12px; font-size:15px; font-weight:600; color:var(--ink);}
+  .hsa-range-btn .sub{font-size:13px; font-weight:500; color:var(--muted); white-space:nowrap;}
+  .hsa-range-btn:disabled{opacity:.45;}
   @media print{
     nav.tabbar, header.topbar .who, .fab, .mvbtn, .star, .addrow, .no-print{display:none !important;}
     body{background:#fff;} main{padding:0;}
@@ -396,7 +412,7 @@
    cents. Formulas mirror check_seed.py exactly (baseline-verified).
    ===================================================================== */
 
-const APP_VERSION = "2027-01-01 · hsa-tabs-export";
+const APP_VERSION = "2027-01-01 · hsa-select-export";
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, el) => (el || document).querySelector(sel);
@@ -2256,6 +2272,8 @@ const HSA = {
   attachTo: null,   // entry id an Add-photo pick belongs to
   saving: false,
   view: "add",      // "add" (submission form) or "list" (running receipts)
+  selecting: false, // delete-selection mode on the Receipts list
+  selected: {},     // entry id -> true, in selection mode
 };
 function hsaDraft() {
   if (!HSA.draft) HSA.draft = { date: todayStr(), person: "Family", what: "", store: "",
@@ -3009,12 +3027,52 @@ function hsaReimbursementPdfParts(title, subtitle, entries, photos, totalLabel) 
     `startxref\n${xrefAt}\n%%EOF`);
   return parts;
 }
-async function hsaExportReimbursement() {
-  const owed = (S.hsaReceipts || [])
+const HSA_RANGES = [
+  { key: "all", label: "All submissions" },
+  { key: "6m", label: "Last 6 months", months: 6 },
+  { key: "3m", label: "Last 3 months", months: 3 },
+  { key: "30d", label: "Last 30 days", days: 30 },
+  { key: "7d", label: "Last 7 days", days: 7 },
+];
+function hsaRangeCutoff(range) {
+  if (!range || (!range.days && !range.months)) return null;
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  if (range.days) d.setDate(d.getDate() - range.days);
+  else d.setMonth(d.getMonth() - range.months);
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function hsaOwedEntries(range) {
+  const cutoff = hsaRangeCutoff(range);
+  return (S.hsaReceipts || [])
     .filter(e => e.paidWith !== "card" && !e.reimbursed)
+    .filter(e => !cutoff || String(e.date || "") >= cutoff)
     .sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")) ||
                     String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
-  if (!owed.length) { toast("Nothing owed to export."); return; }
+}
+function hsaExportChooser() {
+  const buttons = HSA_RANGES.map(range => {
+    const list = hsaOwedEntries(range);
+    const total = list.reduce((s, e) => s + (Number(e.amountCents) || 0), 0);
+    return `<button type="button" class="hsa-range-btn" data-hsa-range="${range.key}" ${list.length ? "" : "disabled"}>
+      <span>${range.label}</span>
+      <span class="sub">${list.length} receipt${list.length === 1 ? "" : "s"} · ${fmt(total)}</span>
+    </button>`;
+  }).join("");
+  openModal(`<h2>Export for reimbursement</h2>
+    <p class="small muted">Owed receipts only, oldest first, summary page plus one page per photo. Pick a range to keep the file smaller if you have a lot.</p>
+    ${buttons}
+    <div class="actions"><button class="btn secondary" data-close>Cancel</button></div>`);
+  bindModalClose();
+  $$("#modal-root [data-hsa-range]").forEach(b => b.addEventListener("click", () => {
+    const range = HSA_RANGES.find(r => r.key === b.dataset.hsaRange);
+    closeModal();
+    hsaExportReimbursement(range);
+  }));
+}
+async function hsaExportReimbursement(range) {
+  const owed = hsaOwedEntries(range);
+  if (!owed.length) { toast("Nothing owed to export in that range."); return; }
   toast("Building reimbursement PDF...");
   const entries = owed.map(e => ({
     dateLabel: hsaDateLabelText(e.date), person: e.person || "",
@@ -3032,12 +3090,13 @@ async function hsaExportReimbursement() {
     }
   }));
   const total = owed.reduce((s, e) => s + (Number(e.amountCents) || 0), 0);
+  const rangeNote = range && range.key !== "all" ? `${range.label} - ` : "";
   const parts = hsaReimbursementPdfParts(
     "HSA reimbursement",
-    `Generated ${hsaDateLabelText(todayStr())} - ${owed.length} receipt${owed.length === 1 ? "" : "s"} paid out of pocket`,
+    `Generated ${hsaDateLabelText(todayStr())} - ${rangeNote}${owed.length} receipt${owed.length === 1 ? "" : "s"} paid out of pocket`,
     entries, photos, fmt(total));
   const pdf = new Blob(parts, { type: "application/pdf" });
-  const name = `hsa-reimbursement-${todayStr()}.pdf`;
+  const name = `hsa-reimbursement-${range && range.key !== "all" ? range.key + "-" : ""}${todayStr()}.pdf`;
   const file = new File([pdf], name, { type: "application/pdf" });
   let shared = false;
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -3111,17 +3170,19 @@ function hsaView() {
       ? `<button type="button" class="btn secondary small" data-hsa-view="${esc(e.id)}">View photo</button>
          <button type="button" class="btn secondary small" data-hsa-pdf="${esc(e.id)}">Receipt PDF</button>`
       : `<button type="button" class="btn secondary small" data-hsa-addphoto="${esc(e.id)}">Add photo</button>`;
-    return `<div class="hsa-entry">
+    const selecting = !!HSA.selecting;
+    const isSel = selecting && !!HSA.selected[e.id];
+    return `<div class="hsa-entry${selecting ? " selecting" : ""}${isSel ? " selected" : ""}"${selecting ? ` data-hsa-select="${esc(e.id)}"` : ""}>
+      ${selecting ? `<div class="hsa-check">${isSel ? "✓" : ""}</div>` : ""}
       <div class="grow">
         <div class="what">${esc(e.what || "")}${tag}</div>
         <div class="meta">${meta}</div>${notes}${pdf}
-        <div class="hsa-actions">${reimbBtn}${photoBtns}
-          <button type="button" class="btn secondary small" data-hsa-del="${esc(e.id)}">Delete</button>
-        </div>
+        ${selecting ? "" : `<div class="hsa-actions">${reimbBtn}${photoBtns}</div>`}
       </div>
       <div class="amt">${fmt(Number(e.amountCents) || 0)}</div>
     </div>`;
   }).join("");
+  const selCount = HSA.selecting ? entries.filter(e => HSA.selected[e.id]).length : 0;
   const formCard = `
   <div class="card hsa-form">
     <h3>Add a receipt</h3>
@@ -3157,10 +3218,22 @@ function hsaView() {
     <button type="button" class="btn hsa-save" id="hsa-save" ${HSA.saving ? "disabled" : ""}>${HSA.saving ? "Saving..." : "Save receipt"}</button>
   </div>`;
   const listCard = `
-  ${owedCount ? `<button type="button" class="btn hsa-export" id="hsa-export">Export owed receipts for reimbursement (PDF)</button>` : ""}
+  ${owedCount && !HSA.selecting ? `<button type="button" class="btn hsa-export" id="hsa-export">Export owed receipts for reimbursement (PDF)</button>` : ""}
   <div class="card">
-    <h3>Receipts</h3>
+    <div class="hsa-list-head">
+      <h3>${HSA.selecting ? "Select receipts" : "Receipts"}</h3>
+      ${entries.length ? (HSA.selecting
+        ? `<div class="hsa-actions">
+             <button type="button" class="btn secondary small" id="hsa-select-all">${selCount === entries.length ? "Clear" : "Select all"}</button>
+             <button type="button" class="btn secondary small" id="hsa-select-cancel">Cancel</button>
+           </div>`
+        : `<button type="button" class="btn secondary small" id="hsa-select-start">Select</button>`) : ""}
+    </div>
     ${rows || '<p class="small muted">No receipts logged yet. Add your first one on the Add receipt tab.</p>'}
+    ${HSA.selecting ? `<div class="hsa-select-bar">
+      <span class="small muted">${selCount} selected</span>
+      <button type="button" class="btn danger small" id="hsa-delete-selected" ${selCount ? "" : "disabled"}>Delete selected</button>
+    </div>` : ""}
   </div>`;
   return `
   <div class="card hsa-total">
@@ -3232,23 +3305,60 @@ function bindHsa() {
     keep(); HSA.view = b.dataset.hsaSub; render();
   }));
   const exportBtn = $("#hsa-export");
-  if (exportBtn) exportBtn.addEventListener("click", () => hsaExportReimbursement());
+  if (exportBtn) exportBtn.addEventListener("click", () => hsaExportChooser());
+  const selStart = $("#hsa-select-start");
+  if (selStart) selStart.addEventListener("click", () => {
+    HSA.selecting = true; HSA.selected = {}; render();
+  });
+  const selCancel = $("#hsa-select-cancel");
+  if (selCancel) selCancel.addEventListener("click", () => {
+    HSA.selecting = false; HSA.selected = {}; render();
+  });
+  const selAll = $("#hsa-select-all");
+  if (selAll) selAll.addEventListener("click", () => {
+    const list = hsaEntries();
+    const all = list.length && list.every(e => HSA.selected[e.id]);
+    HSA.selected = {};
+    if (!all) list.forEach(e => { HSA.selected[e.id] = true; });
+    render();
+  });
+  $$("[data-hsa-select]").forEach(row => row.addEventListener("click", () => {
+    const id = row.dataset.hsaSelect;
+    if (HSA.selected[id]) delete HSA.selected[id]; else HSA.selected[id] = true;
+    render();
+  }));
+  const delSel = $("#hsa-delete-selected");
+  if (delSel) delSel.addEventListener("click", () => hsaDeleteSelected());
   $$("[data-hsa-reimb]").forEach(b => b.addEventListener("click", async () => {
     const e = (S.hsaReceipts || []).find(x => String(x.id) === b.dataset.hsaReimb);
     if (!e) return;
     try { await colRef("hsaReceipts").doc(String(e.id)).update({ reimbursed: !e.reimbursed }); }
     catch (err) { console.error("hsa reimburse", err); toast("Could not update that receipt."); }
   }));
-  $$("[data-hsa-del]").forEach(b => b.addEventListener("click", async () => {
-    const e = (S.hsaReceipts || []).find(x => String(x.id) === b.dataset.hsaDel);
-    if (!e) return;
-    if (!confirm(`Delete this receipt? ${e.what || ""} ${fmt(Number(e.amountCents) || 0)}`)) return;
-    try {
-      await colRef("hsaReceipts").doc(String(e.id)).delete();
-      colRef("hsaPhotos").doc(String(e.id)).delete().catch(() => {});
-      toast("Receipt deleted.");
-    } catch (err) { console.error("hsa delete", err); toast("Could not delete that receipt."); }
-  }));
+}
+async function hsaDeleteSelected() {
+  const entries = (S.hsaReceipts || []).filter(e => HSA.selected[e.id]);
+  if (!entries.length) return;
+  const total = entries.reduce((s, e) => s + (Number(e.amountCents) || 0), 0);
+  const withPhotos = entries.filter(e => e.hasPhoto).length;
+  const n = entries.length;
+  const ok = await confirmActionModal(
+    `Delete ${n} receipt${n === 1 ? "" : "s"}?`,
+    `This permanently deletes ${n} receipt${n === 1 ? "" : "s"} totaling ${fmt(total)}` +
+    (withPhotos ? `, including ${withPhotos} stored photo${withPhotos === 1 ? "" : "s"}` : "") +
+    ". This cannot be undone.",
+    "Delete", true);
+  if (!ok) return;
+  try {
+    await Promise.all(entries.map(e => colRef("hsaReceipts").doc(String(e.id)).delete()));
+    entries.forEach(e => colRef("hsaPhotos").doc(String(e.id)).delete().catch(() => {}));
+    HSA.selecting = false; HSA.selected = {};
+    toast(`Deleted ${n} receipt${n === 1 ? "" : "s"}.`);
+    render();
+  } catch (err) {
+    console.error("hsa delete selected", err);
+    toast("Could not delete those receipts.");
+  }
 }
 async function hsaSave() {
   if (HSA.saving) return;
@@ -3857,7 +3967,7 @@ function confirmBackupRestore() {
 /* Generic in-page yes/no confirmation, same pattern as confirmBackupRestore():
    resolves true only when the user taps the confirm button; Cancel or a
    backdrop click resolves false. Deliberately NOT a native confirm() dialog. */
-function confirmActionModal(title, bodyText, confirmLabel) {
+function confirmActionModal(title, bodyText, confirmLabel, danger) {
   return new Promise(resolve => {
     let settled = false;
     const settle = ok => { if (settled) return; settled = true; closeModal(); resolve(ok); };
@@ -3865,6 +3975,7 @@ function confirmActionModal(title, bodyText, confirmLabel) {
       <p>${esc(bodyText)}</p>
       ${modalActions(confirmLabel)}`);
     const root = $("#modal-root");
+    if (danger) $("[data-save]", root).classList.add("danger");
     $("[data-save]", root).addEventListener("click", () => settle(true));
     $$("[data-close]", root).forEach(b => b.addEventListener("click", () => settle(false)));
     $("#modal-bg").addEventListener("click", e => { if (e.target.id === "modal-bg") settle(false); });
